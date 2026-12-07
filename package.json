@@ -54,6 +54,26 @@
     "./ampapi/browse": {
       "types": "./dist/ampapi/browse.d.ts",
       "import": "./dist/ampapi/browse.js"
+    },
+    "./mp4": {
+      "types": "./dist/mp4/index.d.ts",
+      "import": "./dist/mp4/index.js"
+    },
+    "./playback": {
+      "types": "./dist/playback/index.d.ts",
+      "import": "./dist/playback/index.js"
+    },
+    "./activity": {
+      "types": "./dist/activity/index.d.ts",
+      "import": "./dist/activity/index.js"
+    },
+    "./downloader": {
+      "types": "./dist/downloader/index.d.ts",
+      "import": "./dist/downloader/index.js"
+    },
+    "./player": {
+      "types": "./dist/player/index.d.ts",
+      "import": "./dist/player/index.js"
     }
   },
   "files": [

@@ -11,6 +11,7 @@ export * as account from "./account/index.js";
 export * as hls from "./hls/index.js";
 export * as lyrics from "./lyrics/index.js";
 export * as ampapi from "./ampapi/index.js";
+export * as mp4 from "./mp4/index.js";
 
 export * from "./keystore.js";
 export * from "./lease.js";
