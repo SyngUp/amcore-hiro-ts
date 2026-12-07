@@ -1,0 +1,787 @@
+// Hardened, rate-limited Apple Music AMP API & WebPlayback client
+// (aligned with amcore-hiro-go/ampapi).
+
+import { sha256 } from "../crypto/sha256.js";
+import { RequestGate, type RequestPriority } from "../net/gate.js";
+import { assertAllowedCredentialURL, header, type HttpClient } from "../net/http.js";
+import { fromB64, fromUtf8, toHex, utf8 } from "../util/bytes.js";
+import { CoreError } from "../util/errors.js";
+import type { AppleMusicUrlType } from "./url.js";
+
+export const DEFAULT_API_BASE = "https://amp-api.music.apple.com";
+export const DEFAULT_WEB_PLAYER_BASE = "https://music.apple.com";
+export const DEFAULT_WEB_PLAYBACK_URL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
+export const DEFAULT_LYRICS_SCRIPT = "en-Latn";
+
+const DEFAULT_WEB_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const INDEX_JS_RE = /\/assets\/index[~-][^"'\s]+\.js/;
+const JWT_RE = /eyJ[A-Za-z0-9_\-=]{10,}\.[A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+/g;
+const WEB_PLAY_KID_PREFIX = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.";
+
+export type DeveloperTokenProvider = (
+  forceRefresh: boolean,
+  signal?: AbortSignal,
+) => Promise<{ token: string; expiresAtMs?: number } | null>;
+
+export type MediaUserTokenRefreshFn = (
+  rejectedToken: string,
+  signal?: AbortSignal,
+) => Promise<string | null>;
+
+export interface AmpApiConfig {
+  http: HttpClient;
+  language?: string;
+  tokenTtlMs?: number;
+  gate?: RequestGate;
+  developerTokenProvider?: DeveloperTokenProvider;
+  onMediaUserTokenRejected?: MediaUserTokenRefreshFn;
+  apiBase?: string;
+  webPlayerBase?: string;
+  webPlaybackUrl?: string;
+  allowedHosts?: string[];
+  allowInsecureHttp?: boolean;
+}
+
+export interface ArtworkColors {
+  bgColor?: string;
+  textColor1?: string;
+  textColor2?: string;
+  textColor3?: string;
+  textColor4?: string;
+}
+
+export interface CatalogSong {
+  id: string;
+  name: string;
+  artistName: string;
+  albumName: string;
+  composerName?: string;
+  genreNames: string[];
+  releaseDate?: string;
+  trackNumber?: number;
+  discNumber?: number;
+  trackCount?: number;
+  discCount?: number;
+  durationInMillis?: number;
+  isrc?: string;
+  contentRating?: string;
+  hasLyrics: boolean;
+  appleDigitalMaster: boolean;
+  artworkUrl?: string;
+  artworkColors?: ArtworkColors;
+  enhancedHls?: string;
+  albumId?: string;
+  albumArtist?: string;
+  artistId?: string;
+  copyright?: string;
+  recordLabel?: string;
+  upc?: string;
+  hiResLossless: boolean;
+  audioTraits: string[];
+  url?: string;
+}
+
+export interface CatalogCollection {
+  id: string;
+  type: AppleMusicUrlType;
+  name: string;
+  artist?: string;
+  artworkUrl?: string;
+  artworkColors?: ArtworkColors;
+  artistId?: string;
+  releaseDate?: string;
+  genreNames: string[];
+  contentRating?: string;
+  appleDigitalMaster: boolean;
+  url?: string;
+  trackCount: number;
+  audioTraits: string[];
+  isSingle: boolean;
+  tracks: CatalogSong[];
+}
+
+export interface CatalogArtist {
+  id: string;
+  name: string;
+  url?: string;
+  genreNames: string[];
+  artworkUrl?: string;
+  artworkColors?: ArtworkColors;
+}
+
+export interface CatalogStation {
+  id: string;
+  name: string;
+  artworkUrl?: string;
+  artworkColors?: ArtworkColors;
+  format?: string;
+  isLive: boolean;
+  playParams?: Record<string, unknown>;
+}
+
+export interface MotionArtwork {
+  square?: string;
+  tall?: string;
+  squareColors?: ArtworkColors;
+  tallColors?: ArtworkColors;
+}
+
+export interface LyricsFetchOptions {
+  language?: string;
+  script?: string;
+  signal?: AbortSignal;
+}
+
+export class PlaybackApiError extends CoreError {
+  readonly endpoint: string;
+  readonly customerMessage: string;
+
+  constructor(endpoint: string, failureType: string, customerMessage = "") {
+    const code =
+      failureType === "2002"
+        ? "sessionExpired"
+        : failureType === "3076" || failureType === "3077"
+          ? "regionUnavailable"
+          : "unavailable";
+    super(
+      code,
+      `ampapi.${endpoint}`,
+      `Apple Music ${endpoint} rejected request (failureType ${failureType}${customerMessage ? `: ${customerMessage}` : ""})`,
+      { failureType, retryable: false },
+    );
+    this.name = "PlaybackApiError";
+    this.endpoint = endpoint;
+    this.customerMessage = customerMessage;
+  }
+
+  get userTokenRejected(): boolean {
+    return this.failureType === "2002";
+  }
+
+  get unavailableInRegion(): boolean {
+    return this.failureType === "3076" || this.failureType === "3077";
+  }
+}
+
+export function parseJwtExpiryMs(jwt: string): number | undefined {
+  const parts = jwt.split(".");
+  if (parts.length < 2) return undefined;
+  try {
+    const claims = JSON.parse(fromUtf8(fromB64(parts[1]!))) as { exp?: unknown };
+    if (typeof claims.exp === "number" && Number.isFinite(claims.exp) && claims.exp > 0) {
+      return Math.trunc(claims.exp * 1000);
+    }
+  } catch {
+    // ignore malformed JWT
+  }
+  return undefined;
+}
+
+function jwtHasWebPlayKid(jwt: string): boolean {
+  if (jwt.startsWith(WEB_PLAY_KID_PREFIX)) return true;
+  const parts = jwt.split(".");
+  if (parts.length < 2) return false;
+  try {
+    const hdr = JSON.parse(fromUtf8(fromB64(parts[0]!))) as { kid?: unknown };
+    return hdr.kid === "WebPlayKid";
+  } catch {
+    return false;
+  }
+}
+
+export function extractWebPlayerJwt(jsBody: string): string {
+  const matches = jsBody.match(JWT_RE);
+  if (!matches || matches.length === 0) return "";
+  for (const cand of matches) {
+    if (jwtHasWebPlayKid(cand)) return cand;
+  }
+  return matches[0]!;
+}
+
+function asObj(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+function asStr(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function asNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function asStrArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function parseArtwork(v: unknown): { url?: string; colors?: ArtworkColors } {
+  const a = asObj(v);
+  if (!a) return {};
+  return {
+    url: asStr(a.url) || undefined,
+    colors: {
+      bgColor: asStr(a.bgColor) || undefined,
+      textColor1: asStr(a.textColor1) || undefined,
+      textColor2: asStr(a.textColor2) || undefined,
+      textColor3: asStr(a.textColor3) || undefined,
+      textColor4: asStr(a.textColor4) || undefined,
+    },
+  };
+}
+
+export function normalizeSong(raw: unknown): CatalogSong | null {
+  const obj = asObj(raw);
+  if (!obj) return null;
+  const id = asStr(obj.id);
+  const attrs = asObj(obj.attributes);
+  if (!id || !attrs) return null;
+  const art = parseArtwork(attrs.artwork);
+  const traits = asStrArray(attrs.audioTraits);
+  const rels = asObj(obj.relationships);
+  const albumsData = Array.isArray(asObj(rels?.albums)?.data) ? (asObj(rels?.albums)?.data as unknown[]) : [];
+  const firstAlbum = asObj(albumsData[0]);
+  const firstAlbumAttrs = asObj(firstAlbum?.attributes);
+  const artistsData = Array.isArray(asObj(rels?.artists)?.data) ? (asObj(rels?.artists)?.data as unknown[]) : [];
+  const firstArtist = asObj(artistsData[0]);
+
+  return {
+    id,
+    name: asStr(attrs.name),
+    artistName: asStr(attrs.artistName),
+    albumName: asStr(attrs.albumName) || asStr(firstAlbumAttrs?.name),
+    composerName: asStr(attrs.composerName) || undefined,
+    genreNames: asStrArray(attrs.genreNames),
+    releaseDate: asStr(attrs.releaseDate) || undefined,
+    trackNumber: asNum(attrs.trackNumber),
+    discNumber: asNum(attrs.discNumber),
+    trackCount: asNum(firstAlbumAttrs?.trackCount),
+    durationInMillis: asNum(attrs.durationInMillis),
+    isrc: asStr(attrs.isrc) || undefined,
+    contentRating: asStr(attrs.contentRating) || undefined,
+    hasLyrics: attrs.hasLyrics === true,
+    appleDigitalMaster: attrs.isAppleDigitalMaster === true,
+    artworkUrl: art.url,
+    artworkColors: art.colors,
+    enhancedHls: asStr(asObj(attrs.extendedAssetUrls)?.enhancedHls) || undefined,
+    albumId: asStr(firstAlbum?.id) || undefined,
+    albumArtist: asStr(firstAlbumAttrs?.artistName) || undefined,
+    artistId: asStr(firstArtist?.id) || undefined,
+    copyright: asStr(firstAlbumAttrs?.copyright) || undefined,
+    recordLabel: asStr(firstAlbumAttrs?.recordLabel) || undefined,
+    upc: asStr(firstAlbumAttrs?.upc) || undefined,
+    hiResLossless: traits.includes("hi-res-lossless"),
+    audioTraits: traits,
+    url: asStr(attrs.url) || undefined,
+  };
+}
+
+export class AmpApiClient {
+  readonly http: HttpClient;
+  readonly language: string;
+  readonly gate: RequestGate;
+  readonly apiBase: string;
+  readonly webPlayerBase: string;
+  readonly webPlaybackUrl: string;
+  private readonly allowedHosts: string[];
+  private readonly allowInsecureHttp: boolean;
+  private readonly tokenTtlMs: number;
+  private readonly devTokenProvider?: DeveloperTokenProvider;
+  private readonly onMediaUserTokenRejected?: MediaUserTokenRefreshFn;
+
+  private devToken = "";
+  private devTokenUntilMs = 0;
+  private devTokenFlight: Promise<string> | null = null;
+  private readonly storefrontCache = new Map<string, string>();
+
+  constructor(cfg: AmpApiConfig) {
+    this.http = cfg.http;
+    this.language = cfg.language?.trim() || "en-US";
+    this.tokenTtlMs = cfg.tokenTtlMs && cfg.tokenTtlMs > 0 ? cfg.tokenTtlMs : 12 * 3600 * 1000;
+    this.gate = cfg.gate ?? new RequestGate({ maxConcurrent: 4, requestsPerSecond: 8, burst: 8 });
+    this.apiBase = (cfg.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+    this.webPlayerBase = (cfg.webPlayerBase || DEFAULT_WEB_PLAYER_BASE).replace(/\/+$/, "");
+    this.webPlaybackUrl = cfg.webPlaybackUrl || DEFAULT_WEB_PLAYBACK_URL;
+    this.devTokenProvider = cfg.developerTokenProvider;
+    this.onMediaUserTokenRejected = cfg.onMediaUserTokenRejected;
+    this.allowInsecureHttp = cfg.allowInsecureHttp ?? false;
+
+    const hosts = new Set<string>([".apple.com", ".itunes.apple.com", ".mzstatic.com"]);
+    for (const h of cfg.allowedHosts ?? []) {
+      const clean = h.trim().toLowerCase();
+      if (clean) hosts.add(clean);
+    }
+    for (const raw of [this.apiBase, this.webPlaybackUrl]) {
+      try {
+        hosts.add(new URL(raw).hostname.toLowerCase());
+      } catch {
+        // ignore
+      }
+    }
+    this.allowedHosts = [...hosts];
+  }
+
+  private async scrapeWebDeveloperToken(signal?: AbortSignal): Promise<{ token: string; untilMs: number }> {
+    const htmlResp = await this.http.do({
+      method: "GET",
+      url: `${this.webPlayerBase}/us/browse`,
+      headers: { "User-Agent": DEFAULT_WEB_UA, Accept: "text/html" },
+      signal,
+    });
+    if (htmlResp.status !== 200) {
+      throw new Error(`ampapi: web player page HTTP ${htmlResp.status}`);
+    }
+    const html = fromUtf8(htmlResp.body);
+    const jsMatch = INDEX_JS_RE.exec(html);
+    if (!jsMatch) throw new Error("ampapi: could not find web player index JS bundle");
+    const jsUrl = new URL(jsMatch[0], this.webPlayerBase).toString();
+    const jsResp = await this.http.do({
+      method: "GET",
+      url: jsUrl,
+      headers: { "User-Agent": DEFAULT_WEB_UA, Accept: "*/*" },
+      signal,
+    });
+    if (jsResp.status !== 200) throw new Error(`ampapi: web player JS HTTP ${jsResp.status}`);
+    const token = extractWebPlayerJwt(fromUtf8(jsResp.body));
+    if (!token) throw new Error("ampapi: no developer JWT found in web player bundle");
+    const exp = parseJwtExpiryMs(token);
+    const maxUntil = Date.now() + this.tokenTtlMs;
+    const untilMs = exp ? Math.min(exp - 300_000, maxUntil) : maxUntil;
+    return { token, untilMs };
+  }
+
+  async getDeveloperToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {
+    if (!forceRefresh && this.devToken && Date.now() < this.devTokenUntilMs) {
+      return this.devToken;
+    }
+    if (this.devTokenFlight) return this.devTokenFlight;
+    this.devTokenFlight = (async () => {
+      try {
+        if (this.devTokenProvider) {
+          const supplied = await this.devTokenProvider(forceRefresh, signal);
+          if (supplied && supplied.token.trim()) {
+            const tok = supplied.token.trim();
+            const exp = supplied.expiresAtMs ?? parseJwtExpiryMs(tok);
+            this.devToken = tok;
+            this.devTokenUntilMs = exp ? Math.min(exp - 300_000, Date.now() + this.tokenTtlMs) : Date.now() + this.tokenTtlMs;
+            return tok;
+          }
+        }
+        const scraped = await this.scrapeWebDeveloperToken(signal);
+        this.devToken = scraped.token;
+        this.devTokenUntilMs = scraped.untilMs;
+        return scraped.token;
+      } finally {
+        this.devTokenFlight = null;
+      }
+    })();
+    return this.devTokenFlight;
+  }
+
+  /**
+   * Executes an authenticated AMP API or play.* request with single-flight JWT,
+   * RequestGate rate limiting, 429 cooldown retry, and 401/403 token refresh retry.
+   */
+  async requestJson<T = Record<string, unknown>>(opts: {
+    method?: string;
+    pathOrUrl: string;
+    query?: Record<string, string | undefined>;
+    mediaUserToken?: string;
+    userTokenHeader?: string;
+    body?: unknown;
+    priority?: RequestPriority;
+    signal?: AbortSignal;
+  }): Promise<T> {
+    const rawUrl = opts.pathOrUrl.startsWith("http://") || opts.pathOrUrl.startsWith("https://")
+      ? opts.pathOrUrl
+      : `${this.apiBase}${opts.pathOrUrl.startsWith("/") ? "" : "/"}${opts.pathOrUrl}`;
+    const u = new URL(rawUrl);
+    if (opts.query) {
+      for (const [k, v] of Object.entries(opts.query)) {
+        if (v !== undefined && v !== "") u.searchParams.set(k, v);
+      }
+    }
+    const finalUrl = u.toString();
+    assertAllowedCredentialURL(finalUrl, this.allowedHosts, this.allowInsecureHttp);
+
+    const method = (opts.method ?? "GET").toUpperCase();
+    const userHdrName = opts.userTokenHeader ?? "Media-User-Token";
+    let mut = opts.mediaUserToken?.trim() ?? "";
+    const payload = opts.body !== undefined ? utf8(JSON.stringify(opts.body)) : undefined;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const devToken = await this.getDeveloperToken(attempt > 0, opts.signal);
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${devToken}`,
+        Origin: this.webPlayerBase,
+        Referer: `${this.webPlayerBase}/`,
+        Accept: "application/json",
+        "Accept-Language": this.language,
+        "User-Agent": DEFAULT_WEB_UA,
+      };
+      if (mut) headers[userHdrName] = mut;
+      if (payload) headers["Content-Type"] = "application/json";
+
+      const resp = await this.gate.run(
+        () => this.http.do({ method, url: finalUrl, headers, body: payload, signal: opts.signal }),
+        { priority: opts.priority ?? "data", signal: opts.signal },
+      );
+
+      if (resp.status === 429 && attempt < 2) {
+        const retryMs = RequestGate.parseRetryAfterMs(header(resp, "retry-after"));
+        this.gate.noteRateLimit(retryMs);
+        continue;
+      }
+
+      if ((resp.status === 401 || resp.status === 403) && attempt === 0) {
+        if (this.devToken === devToken) {
+          this.devToken = "";
+          this.devTokenUntilMs = 0;
+        }
+        if (mut && this.onMediaUserTokenRejected) {
+          const refreshed = await this.onMediaUserTokenRejected(mut, opts.signal);
+          if (refreshed && refreshed.trim()) mut = refreshed.trim();
+        }
+        continue;
+      }
+
+      if (resp.status < 200 || resp.status >= 300) {
+        throw new CoreError(
+          resp.status === 401 || resp.status === 403
+            ? "sessionExpired"
+            : resp.status === 429
+              ? "rateLimited"
+              : "unavailable",
+          `ampapi.${method}`,
+          `ampapi HTTP ${resp.status} for ${u.pathname}`,
+          { status: resp.status, retryable: resp.status === 429 || resp.status >= 500 },
+        );
+      }
+
+      if (resp.body.byteLength === 0) return {} as T;
+      return JSON.parse(fromUtf8(resp.body)) as T;
+    }
+
+    throw new CoreError("rateLimited", "ampapi", `ampapi exhausted retries for ${u.pathname}`, { retryable: true });
+  }
+
+  async getAccountStorefront(mediaUserToken: string, signal?: AbortSignal): Promise<string> {
+    const key = toHex(sha256(utf8(mediaUserToken.trim())));
+    const cached = this.storefrontCache.get(key);
+    if (cached) return cached;
+    const doc = await this.requestJson<{ data?: Array<{ id?: string }> }>({
+      pathOrUrl: "/v1/me/storefront",
+      mediaUserToken,
+      signal,
+    });
+    const sf = doc.data?.[0]?.id?.trim().toLowerCase() ?? "";
+    if (!sf) throw new Error("ampapi: /v1/me/storefront returned no storefront");
+    this.storefrontCache.set(key, sf);
+    return sf;
+  }
+
+  async getSong(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogSong> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/songs/${encodeURIComponent(id)}`,
+      query: {
+        l: this.language,
+        include: "albums,artists",
+        extend: "extendedAssetUrls",
+      },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const song = normalizeSong(doc.data?.[0]);
+    if (!song) throw new CoreError("unavailable", "ampapi.getSong", `song ${id} not found`);
+    return song;
+  }
+
+  async getSongs(
+    storefront: string,
+    ids: string[],
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogSong[]> {
+    const out: CatalogSong[] = [];
+    for (let i = 0; i < ids.length; i += 300) {
+      const batch = ids.slice(i, i + 300);
+      const doc = await this.requestJson<{ data?: unknown[] }>({
+        pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/songs`,
+        query: {
+          ids: batch.join(","),
+          l: this.language,
+          include: "albums,artists",
+          extend: "extendedAssetUrls",
+        },
+        mediaUserToken: opts?.mediaUserToken,
+        signal: opts?.signal,
+      });
+      for (const item of doc.data ?? []) {
+        const s = normalizeSong(item);
+        if (s) out.push(s);
+      }
+    }
+    return out;
+  }
+
+  async getAlbum(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogCollection> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/albums/${encodeURIComponent(id)}`,
+      query: {
+        l: this.language,
+        include: "tracks,artists",
+        "extend[songs]": "extendedAssetUrls",
+      },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const obj = asObj(doc.data?.[0]);
+    const attrs = asObj(obj?.attributes);
+    if (!obj || !attrs) throw new CoreError("unavailable", "ampapi.getAlbum", `album ${id} not found`);
+    const art = parseArtwork(attrs.artwork);
+    const rels = asObj(obj.relationships);
+    const rawTracks = Array.isArray(asObj(rels?.tracks)?.data) ? (asObj(rels?.tracks)?.data as unknown[]) : [];
+    const tracks = rawTracks.map(normalizeSong).filter((s): s is CatalogSong => s !== null);
+    return {
+      id: asStr(obj.id),
+      type: "album",
+      name: asStr(attrs.name),
+      artist: asStr(attrs.artistName) || undefined,
+      artworkUrl: art.url,
+      artworkColors: art.colors,
+      releaseDate: asStr(attrs.releaseDate) || undefined,
+      genreNames: asStrArray(attrs.genreNames),
+      contentRating: asStr(attrs.contentRating) || undefined,
+      appleDigitalMaster: attrs.isAppleDigitalMaster === true,
+      url: asStr(attrs.url) || undefined,
+      trackCount: asNum(attrs.trackCount) ?? tracks.length,
+      audioTraits: asStrArray(attrs.audioTraits),
+      isSingle: attrs.isSingle === true,
+      tracks,
+    };
+  }
+
+  async getPlaylist(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogCollection> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/playlists/${encodeURIComponent(id)}`,
+      query: {
+        l: this.language,
+        include: "tracks",
+        "extend[songs]": "extendedAssetUrls",
+      },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const obj = asObj(doc.data?.[0]);
+    const attrs = asObj(obj?.attributes);
+    if (!obj || !attrs) throw new CoreError("unavailable", "ampapi.getPlaylist", `playlist ${id} not found`);
+    const art = parseArtwork(attrs.artwork);
+    const rels = asObj(obj.relationships);
+    const tracksRel = asObj(rels?.tracks);
+    const tracks: CatalogSong[] = [];
+    const pushRaw = (items: unknown[]) => {
+      for (const item of items) {
+        const s = normalizeSong(item);
+        if (s) tracks.push(s);
+      }
+    };
+    if (Array.isArray(tracksRel?.data)) pushRaw(tracksRel.data);
+
+    let nextPath = asStr(tracksRel?.next);
+    while (nextPath) {
+      const page = await this.requestJson<{ data?: unknown[]; next?: string }>({
+        pathOrUrl: nextPath,
+        mediaUserToken: opts?.mediaUserToken,
+        signal: opts?.signal,
+      });
+      if (Array.isArray(page.data)) pushRaw(page.data);
+      nextPath = asStr(page.next);
+    }
+
+    return {
+      id: asStr(obj.id),
+      type: "playlist",
+      name: asStr(attrs.name),
+      artist: asStr(attrs.curatorName) || undefined,
+      artworkUrl: art.url,
+      artworkColors: art.colors,
+      genreNames: [],
+      appleDigitalMaster: false,
+      url: asStr(attrs.url) || undefined,
+      trackCount: tracks.length,
+      audioTraits: [],
+      isSingle: false,
+      tracks,
+    };
+  }
+
+  async getArtist(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogArtist> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/artists/${encodeURIComponent(id)}`,
+      query: { l: this.language },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const obj = asObj(doc.data?.[0]);
+    const attrs = asObj(obj?.attributes);
+    if (!obj || !attrs) throw new CoreError("unavailable", "ampapi.getArtist", `artist ${id} not found`);
+    const art = parseArtwork(attrs.artwork);
+    return {
+      id: asStr(obj.id),
+      name: asStr(attrs.name),
+      url: asStr(attrs.url) || undefined,
+      genreNames: asStrArray(attrs.genreNames),
+      artworkUrl: art.url,
+      artworkColors: art.colors,
+    };
+  }
+
+  async getStation(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogStation> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/stations/${encodeURIComponent(id)}`,
+      query: { l: this.language },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const obj = asObj(doc.data?.[0]);
+    const attrs = asObj(obj?.attributes);
+    if (!obj || !attrs) throw new CoreError("unavailable", "ampapi.getStation", `station ${id} not found`);
+    const art = parseArtwork(attrs.artwork);
+    return {
+      id: asStr(obj.id),
+      name: asStr(attrs.name),
+      artworkUrl: art.url,
+      artworkColors: art.colors,
+      format: asStr(asObj(attrs.playParams)?.format) || undefined,
+      isLive: attrs.isLive === true,
+      playParams: asObj(attrs.playParams),
+    };
+  }
+
+  async getMotionArtwork(
+    storefront: string,
+    albumId: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<MotionArtwork> {
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/albums/${encodeURIComponent(albumId)}`,
+      query: { l: this.language, extend: "editorialVideo" },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const attrs = asObj(asObj(doc.data?.[0])?.attributes);
+    const ev = asObj(attrs?.editorialVideo);
+    const sq = asObj(ev?.motionDetailSquare) ?? asObj(ev?.motionSquareVideo1x1);
+    const tall = asObj(ev?.motionDetailTall) ?? asObj(ev?.motionTallVideo3x4);
+    return {
+      square: asStr(sq?.video) || undefined,
+      tall: asStr(tall?.video) || undefined,
+      squareColors: parseArtwork(sq?.previewFrame).colors,
+      tallColors: parseArtwork(tall?.previewFrame).colors,
+    };
+  }
+
+  /**
+   * Fetches TTML lyrics from `/syllable-lyrics` with automatic fallback to `/lyrics`.
+   */
+  async getSongLyrics(
+    mediaUserToken: string,
+    storefront: string,
+    songId: string,
+    opts?: LyricsFetchOptions,
+  ): Promise<string> {
+    const lang = opts?.language?.trim() || "en";
+    const query: Record<string, string | undefined> = {
+      "l[lyrics]": lang,
+      extend: "ttmlLocalizations",
+      "l[script]": opts?.script?.trim() || undefined,
+    };
+    const tryEndpoint = async (suffix: string): Promise<string> => {
+      try {
+        const doc = await this.requestJson<{ data?: Array<{ attributes?: { ttml?: string; ttmlLocalizations?: string } }> }>({
+          pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/songs/${encodeURIComponent(songId)}/${suffix}`,
+          query,
+          mediaUserToken,
+          signal: opts?.signal,
+        });
+        const attrs = doc.data?.[0]?.attributes;
+        return (attrs?.ttmlLocalizations || attrs?.ttml || "").trim();
+      } catch (err) {
+        if (err instanceof CoreError && err.status === 404) return "";
+        throw err;
+      }
+    };
+    const syllable = await tryEndpoint("syllable-lyrics");
+    if (syllable) return syllable;
+    const plain = await tryEndpoint("lyrics");
+    if (plain) return plain;
+    throw new CoreError("unavailable", "ampapi.getSongLyrics", "Apple Music returned no lyrics");
+  }
+
+  /**
+   * Resolves the unencrypted presigned blobstore M4A URL for an uploaded iCloud Music Library track.
+   */
+  async getUploadAsset(mediaUserToken: string, libraryId: string, signal?: AbortSignal): Promise<string> {
+    const doc = await this.requestJson<{
+      failureType?: string | number;
+      customerMessage?: string;
+      songList?: Array<{ assets?: Array<{ URL?: string; metadata?: { fileExtension?: string } }> }>;
+    }>({
+      method: "POST",
+      pathOrUrl: this.webPlaybackUrl,
+      mediaUserToken,
+      userTokenHeader: "X-Apple-Music-User-Token",
+      body: {
+        universalLibraryId: libraryId,
+        isLibrary: true,
+        language: this.language,
+      },
+      priority: "playback",
+      signal,
+    });
+    if (doc.failureType !== undefined && doc.failureType !== null && String(doc.failureType).trim() !== "") {
+      throw new PlaybackApiError("webPlayback", String(doc.failureType).trim(), doc.customerMessage?.trim());
+    }
+    for (const song of doc.songList ?? []) {
+      for (const asset of song.assets ?? []) {
+        if (asset.metadata?.fileExtension !== "m4a" || !asset.URL) continue;
+        try {
+          const u = new URL(asset.URL);
+          const host = u.hostname.toLowerCase();
+          if (
+            u.protocol === "https:" &&
+            (host.endsWith(".blobstore.apple.com") || host.endsWith("-blobstore.apple.com"))
+          ) {
+            return asset.URL;
+          }
+        } catch {
+          // ignore malformed URL
+        }
+      }
+    }
+    throw new CoreError(
+      "unavailable",
+      "ampapi.getUploadAsset",
+      "Apple Music webPlayback returned no unencrypted upload asset",
+    );
+  }
+}

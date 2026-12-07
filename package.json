@@ -34,6 +34,26 @@
     "./account": {
       "types": "./dist/account/index.d.ts",
       "import": "./dist/account/index.js"
+    },
+    "./hls": {
+      "types": "./dist/hls/index.d.ts",
+      "import": "./dist/hls/index.js"
+    },
+    "./lyrics": {
+      "types": "./dist/lyrics/index.d.ts",
+      "import": "./dist/lyrics/index.js"
+    },
+    "./ampapi": {
+      "types": "./dist/ampapi/index.d.ts",
+      "import": "./dist/ampapi/index.js"
+    },
+    "./ampapi/library": {
+      "types": "./dist/ampapi/library.d.ts",
+      "import": "./dist/ampapi/library.js"
+    },
+    "./ampapi/browse": {
+      "types": "./dist/ampapi/browse.d.ts",
+      "import": "./dist/ampapi/browse.js"
     }
   },
   "files": [

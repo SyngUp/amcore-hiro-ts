@@ -1,0 +1,205 @@
+// LRC, Enhanced LRC (ELRC), SRT, and plain-text converters (1:1 parity with amcore-hiro-go/lyrics/lrc.go).
+
+import { collapseSpace, parseTTML, parseTimestampMs } from "./ttml.js";
+import {
+  EmptyLyricsError,
+  NoSyncLyricsError,
+  type LRCOptions,
+  type LocalizedTrack,
+  type LyricsDocument,
+  type TextSegment,
+} from "./types.js";
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function pad3(n: number): string {
+  if (n < 10) return `00${n}`;
+  if (n < 100) return `0${n}`;
+  return String(n);
+}
+
+/** Formats milliseconds as LRC "MM:SS.cc" (centiseconds truncated, matching Apple Music / amdl). */
+export function formatLrcTime(ms: number): string {
+  const clamped = Math.max(0, Math.trunc(ms));
+  const totalSec = Math.floor(clamped / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  const cs = Math.floor((clamped % 1000) / 10);
+  return `${pad2(mins)}:${pad2(secs)}.${pad2(cs)}`;
+}
+
+export function formatLrcTimeRaw(raw: string): string {
+  return formatLrcTime(parseTimestampMs(raw));
+}
+
+export function formatLineStamp(ms: number): string {
+  return `[${formatLrcTime(ms)}]`;
+}
+
+export function formatSrtTime(ms: number): string {
+  const clamped = Math.max(0, Math.trunc(ms));
+  const hours = Math.floor(clamped / 3_600_000);
+  const mins = Math.floor((clamped % 3_600_000) / 60_000);
+  const secs = Math.floor((clamped % 60_000) / 1000);
+  const remMs = clamped % 1000;
+  return `${pad2(hours)}:${pad2(mins)}:${pad2(secs)},${pad3(remMs)}`;
+}
+
+export function selectLocalizedTrack(
+  tracks: LocalizedTrack[],
+  langPrefix?: string,
+): LocalizedTrack | undefined {
+  if (tracks.length === 0) return undefined;
+  const prefix = (langPrefix ?? "").trim().toLowerCase();
+  if (!prefix) return tracks[0];
+
+  for (const t of tracks) {
+    const lang = t.lang.trim().toLowerCase();
+    if (lang === prefix || lang.startsWith(`${prefix}-`)) return t;
+  }
+  const dash = prefix.indexOf("-");
+  if (dash > 0) {
+    const base = prefix.slice(0, dash);
+    for (const t of tracks) {
+      const lang = t.lang.trim().toLowerCase();
+      if (lang === base || lang.startsWith(`${base}-`)) return t;
+    }
+  }
+  return undefined;
+}
+
+function formatSegments(fallbackText: string, segments: TextSegment[], wordTiming: boolean): string {
+  if (!wordTiming || !segments.some((s) => s.hasBegin)) {
+    return fallbackText;
+  }
+  let buf = "";
+  let lastEnd = 0;
+  let hasEnd = false;
+  for (const seg of segments) {
+    if (!seg.hasBegin) {
+      buf += seg.text;
+      continue;
+    }
+    buf += `<${formatLrcTime(seg.startMs)}>${seg.text}`;
+    if (seg.hasEnd) {
+      lastEnd = seg.endMs;
+      hasEnd = true;
+    }
+  }
+  let line = collapseSpace(buf);
+  if (hasEnd) line += `<${formatLrcTime(lastEnd)}>`;
+  return line;
+}
+
+export function formatLRC(doc: LyricsDocument | null, opts: LRCOptions = {}): string {
+  if (!doc) throw new EmptyLyricsError();
+  if (doc.plainText) return doc.rawPlainText;
+  if (doc.timing === "none") {
+    return doc.lines
+      .map((l) => l.fullText || l.text)
+      .filter((t) => t !== "")
+      .join("\n");
+  }
+
+  const replacementTrack = opts.applyReplacements
+    ? selectLocalizedTrack(doc.replacements, opts.language)
+    : undefined;
+  const translationTrack = opts.translation
+    ? selectLocalizedTrack(doc.translations, opts.language)
+    : undefined;
+  const pronunciationTrack = opts.pronunciation
+    ? selectLocalizedTrack(doc.transliterations, opts.scriptLanguage)
+    : undefined;
+
+  const out: string[] = [];
+  for (const l of doc.lines) {
+    let fullText = l.fullText;
+    let segments = l.segments;
+    if (replacementTrack && l.key) {
+      const rep = replacementTrack.lines.get(l.key);
+      if (rep && rep.text) {
+        fullText = rep.text;
+        segments = rep.segments;
+      }
+    }
+    if (!fullText) continue;
+    if (!l.hasBegin) throw new NoSyncLyricsError();
+
+    const prefix = `[${formatLrcTime(l.startMs)}]`;
+    out.push(prefix + formatSegments(fullText, segments, Boolean(opts.wordTiming)));
+
+    if (opts.translation) {
+      let tr = "";
+      if (translationTrack && l.key) {
+        tr = translationTrack.lines.get(l.key)?.text ?? "";
+      }
+      if (!tr) tr = l.inlineTranslation;
+      if (tr && tr.toLowerCase() !== fullText.toLowerCase()) {
+        out.push(prefix + tr);
+      }
+    }
+
+    if (opts.pronunciation && pronunciationTrack && l.key) {
+      const rom = pronunciationTrack.lines.get(l.key);
+      if (rom && rom.text && rom.text.toLowerCase() !== fullText.toLowerCase()) {
+        out.push(prefix + formatSegments(rom.text, rom.segments, Boolean(opts.wordTiming)));
+      }
+    }
+  }
+
+  return out.join("\n");
+}
+
+export function toLRC(raw: string, opts: LRCOptions = {}): string {
+  return formatLRC(parseTTML(raw), opts);
+}
+
+export function formatSRT(doc: LyricsDocument | null, opts: Pick<LRCOptions, "language" | "translation" | "applyReplacements"> = {}): string {
+  if (!doc) throw new EmptyLyricsError();
+  const replacementTrack = opts.applyReplacements
+    ? selectLocalizedTrack(doc.replacements, opts.language)
+    : undefined;
+  const translationTrack = opts.translation
+    ? selectLocalizedTrack(doc.translations, opts.language)
+    : undefined;
+
+  const entries: string[] = [];
+  const timed = doc.lines.filter((l) => (l.fullText || l.text) && l.hasBegin);
+  for (let i = 0; i < timed.length; i++) {
+    const l = timed[i]!;
+    let text = l.fullText || l.text;
+    if (replacementTrack && l.key) {
+      const rep = replacementTrack.lines.get(l.key);
+      if (rep?.text) text = rep.text;
+    }
+    const endMs =
+      l.hasEnd && l.endMs > l.startMs
+        ? l.endMs
+        : i + 1 < timed.length
+          ? Math.min(l.startMs + 6000, timed[i + 1]!.startMs)
+          : l.startMs + 6000;
+
+    let body = text;
+    if (opts.translation) {
+      const tr = (translationTrack && l.key ? translationTrack.lines.get(l.key)?.text : "") || l.inlineTranslation;
+      if (tr && tr.toLowerCase() !== text.toLowerCase()) body += `\n${tr}`;
+    }
+    entries.push(`${entries.length + 1}\n${formatSrtTime(l.startMs)} --> ${formatSrtTime(endMs)}\n${body}`);
+  }
+  return entries.join("\n\n");
+}
+
+export function toSRT(raw: string, opts?: Pick<LRCOptions, "language" | "translation" | "applyReplacements">): string {
+  return formatSRT(parseTTML(raw), opts);
+}
+
+export function formatPlainText(doc: LyricsDocument | null): string {
+  if (!doc) return "";
+  if (doc.plainText) return doc.rawPlainText;
+  return doc.lines
+    .map((l) => l.fullText || l.text)
+    .filter((t) => t !== "")
+    .join("\n");
+}

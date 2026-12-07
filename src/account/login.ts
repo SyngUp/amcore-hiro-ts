@@ -288,18 +288,20 @@ export class StoreAuthClient {
   }
 }
 
+export interface LoginOptions {
+  existingDevice?: DeviceProfileFile | null;
+  twoFactorCode?: string;
+  onTwoFactorRequired?: () => Promise<string>;
+  onDeviceReady?: (device: DeviceProfileFile) => void;
+  onStage?: (stage: string) => void;
+  signal?: AbortSignal;
+}
+
 export async function provisionAndLogin(
   http: HttpClient,
   email: string,
   password: string,
-  opts?: {
-    existingDevice?: DeviceProfileFile | null;
-    twoFactorCode?: string;
-    onTwoFactorRequired?: () => Promise<string>;
-    onDeviceReady?: (device: DeviceProfileFile) => void;
-    onStage?: (stage: string) => void;
-    signal?: AbortSignal;
-  },
+  opts?: LoginOptions,
 ): Promise<{ device: DeviceProfileFile; session: StoreSessionFile }> {
   const cleanEmail = email.trim();
   const id = identityFromUsername(cleanEmail);
