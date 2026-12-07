@@ -1,0 +1,10 @@
+node_modules/
+dist/
+goldens/out/
+.artideck/
+.state/
+.state*/
+.out/
+*.m4a
+*.tsbuildinfo
+.DS_Store

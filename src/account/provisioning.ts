@@ -1,0 +1,723 @@
+// Pure-TS port of amcore-hiro-go/account/provisioning.go and profile.go (ProvisionStore).
+import { aesEcbDecrypt, aesEcbEncrypt, SBOX, sha1, sha256 } from "../crypto/index.js";
+import {
+  deviceIDFromAndroidID,
+  hardwareHashFromAndroidID,
+  storeGUIDFromAndroidID,
+  type DeviceIdentity,
+} from "../fairplay/identity.js";
+import type { HttpClient } from "../net/http.js";
+import { plistDecodeDict, plistEncode, type PlistDict } from "../util/plist.js";
+import type { DeviceProfileFile } from "../store/types.js";
+import { concat, fromB64, fromUtf8, putU32be, putU64be, toB64, toHex, u32be, utf8 } from "../util/bytes.js";
+import { cryptoRandom as randomBytes } from "../util/rng.js";
+import { adiParamEndData, adiParamRequestData } from "./auth-tables.generated.js";
+import { adjustHardwareMixer, adjustHardwareSeed, provRotl8 } from "./provisioning-adjust.generated.js";
+
+export const GSA_LOOKUP_URL = "https://gsa.apple.com/grandslam/GsService2/lookup";
+export const STORE_BAG_URL = "https://init.itunes.apple.com/bag.xml?ix=6";
+export const DEFAULT_AGENT = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)";
+export const DEFAULT_STOREFRONT = "143441-1,29";
+const CONTROL_AGENT = "akd/1.0";
+const MAC_CLIENT_INFO = "<MacBookPro18,3> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+const PROV_STATE_SIZE = 384;
+const PROV_STORE_PKT_LEN = 260;
+const PROV_CHALLENGE_MIN = 324;
+const PROV_PTM_MARKER = 0xed9281d8;
+const PROFILE_STORE = 0x33;
+
+export interface BodyEntropy {
+  sessionRandom: Uint8Array; // 32B
+  firstNonce: Uint8Array; // 20B
+  secondNonce: Uint8Array; // 20B
+  padding: Uint8Array; // 12B
+}
+
+interface ProvMatrixColumn {
+  sourceByte: number;
+  rowMask: number;
+  columnMap: Uint8Array; // 8B
+}
+
+interface ProvMatrixCodec {
+  offset: number;
+  basisOffset: Uint8Array; // 8B
+  columns: ProvMatrixColumn[]; // 8
+}
+
+interface ResponseKeyParams {
+  inputMatrixCodecs: ProvMatrixCodec[]; // 4
+  encodedKeyMaps: Uint8Array[]; // 4 x 8B
+  decodedKeyMaps: Uint8Array[]; // 4 x 8B
+  roundKeyMasks: Uint8Array; // 176B
+}
+
+interface SpimParams {
+  key: Uint8Array; // 16B
+  iv: Uint8Array; // 16B
+}
+
+interface SelectorParams {
+  key: Uint8Array; // 16B
+  iv: Uint8Array; // 16B
+  inputMask: Uint8Array; // 16B
+}
+
+interface ProvStartParams {
+  selector: SelectorParams;
+  hardware: Uint8Array; // 272B
+  spim: SpimParams;
+  responseKey: ResponseKeyParams;
+  hashSuffix: Uint8Array; // 24B
+  digestKey: Uint8Array; // 16B
+}
+
+interface ProvEndParams {
+  spim: SpimParams;
+  responseKey: ResponseKeyParams;
+  keyDerivationKey: Uint8Array; // 16B
+  authKey: Uint8Array; // 16B
+}
+
+class ParamReader {
+  cursor = 0;
+  private readonly data: Uint8Array;
+  constructor(data: Uint8Array) {
+    this.data = data;
+  }
+  readByte(): number {
+    if (this.cursor >= this.data.length) throw new Error("auth: truncated algorithm parameters");
+    return this.data[this.cursor++]!;
+  }
+  read(n: number): Uint8Array {
+    if (n > this.data.length - this.cursor) throw new Error("auth: truncated algorithm parameters");
+    const out = this.data.slice(this.cursor, this.cursor + n);
+    this.cursor += n;
+    return out;
+  }
+}
+
+export function applyLinear(basis: Uint8Array, value: number): number {
+  let res = 0;
+  for (let bit = 0; bit < 8; bit++) {
+    if (((value >>> bit) & 1) !== 0) res ^= basis[bit]!;
+  }
+  return res & 0xff;
+}
+
+export function aesMultiply(left: number, right: number): number {
+  let a = left & 0xff;
+  let b = right & 0xff;
+  let res = 0;
+  while (b !== 0) {
+    if ((b & 1) !== 0) res ^= a;
+    const hi = a & 0x80;
+    a = (a << 1) & 0xff;
+    if (hi !== 0) a ^= 0x1b;
+    b >>>= 1;
+  }
+  return res & 0xff;
+}
+
+export function expandAES128Key(key: Uint8Array): Uint8Array[] {
+  if (key.length !== 16) throw new Error(`auth: AES-128 key must be 16 bytes, got ${key.length}`);
+  const sched: Uint8Array[] = [key.slice()];
+  let rcon = 1;
+  for (let r = 1; r < 11; r++) {
+    const prev = sched[r - 1]!;
+    const cur = new Uint8Array(16);
+    const trans = [
+      SBOX[prev[13]!]! ^ rcon,
+      SBOX[prev[14]!]!,
+      SBOX[prev[15]!]!,
+      SBOX[prev[12]!]!,
+    ];
+    for (let i = 0; i < 16; i++) {
+      cur[i] = i < 4 ? prev[i]! ^ trans[i]! : prev[i]! ^ cur[i - 4]!;
+    }
+    sched.push(cur);
+    rcon = aesMultiply(rcon, 2);
+  }
+  return sched;
+}
+
+export function aesBlockEncrypt(key: Uint8Array, block: Uint8Array): Uint8Array {
+  return aesEcbEncrypt(key, block);
+}
+
+export function aesBlockDecrypt(key: Uint8Array, block: Uint8Array): Uint8Array {
+  return aesEcbDecrypt(key, block);
+}
+
+function readProvMatrixCodec(r: ParamReader): ProvMatrixCodec {
+  const offset = r.readByte();
+  const basisOffset = r.read(8);
+  const columns: ProvMatrixColumn[] = [];
+  for (let i = 0; i < 8; i++) {
+    const sourceByte = r.readByte();
+    const rowMask = r.readByte();
+    const columnMap = r.read(8);
+    columns.push({ sourceByte, rowMask, columnMap });
+  }
+  return { offset, basisOffset, columns };
+}
+
+function readResponseKeyParams(r: ParamReader): ResponseKeyParams {
+  const inputMatrixCodecs: ProvMatrixCodec[] = [];
+  for (let i = 0; i < 4; i++) inputMatrixCodecs.push(readProvMatrixCodec(r));
+  const encodedKeyMaps: Uint8Array[] = [];
+  for (let i = 0; i < 4; i++) encodedKeyMaps.push(r.read(8));
+  const decodedKeyMaps: Uint8Array[] = [];
+  for (let i = 0; i < 4; i++) decodedKeyMaps.push(r.read(8));
+  const roundKeyMasks = r.read(176);
+  return { inputMatrixCodecs, encodedKeyMaps, decodedKeyMaps, roundKeyMasks };
+}
+
+function parseProvStartParams(): ProvStartParams {
+  const r = new ParamReader(adiParamRequestData);
+  const selector: SelectorParams = {
+    key: r.read(16),
+    iv: r.read(16),
+    inputMask: r.read(16),
+  };
+  const hardware = r.read(272);
+  const spim: SpimParams = { key: r.read(16), iv: r.read(16) };
+  const responseKey = readResponseKeyParams(r);
+  const hashSuffix = r.read(24);
+  const digestKey = r.read(16);
+  if (r.cursor !== 988) throw new Error(`auth: request params cursor ${r.cursor} != 988`);
+  return { selector, hardware, spim, responseKey, hashSuffix, digestKey };
+}
+
+function parseProvEndParams(): ProvEndParams {
+  const r = new ParamReader(adiParamEndData);
+  const spim: SpimParams = { key: r.read(16), iv: r.read(16) };
+  const responseKey = readResponseKeyParams(r);
+  const keyDerivationKey = r.read(16);
+  const authKey = r.read(16);
+  if (r.cursor !== adiParamEndData.length) {
+    throw new Error("auth: unread bytes in end parameters");
+  }
+  return { spim, responseKey, keyDerivationKey, authKey };
+}
+
+function invertByteMap(basis: Uint8Array): Uint8Array {
+  const rows = new Uint16Array(8);
+  for (let row = 0; row < 8; row++) {
+    let val = 1 << (8 + row);
+    for (let col = 0; col < 8; col++) {
+      if ((basis[col]! & (1 << row)) !== 0) val |= 1 << col;
+    }
+    rows[row] = val;
+  }
+  for (let col = 0; col < 8; col++) {
+    let pivot = col;
+    while (pivot < 8 && (rows[pivot]! & (1 << col)) === 0) pivot++;
+    if (pivot === 8) throw new Error("auth: singular linear map");
+    const tmp = rows[col]!;
+    rows[col] = rows[pivot]!;
+    rows[pivot] = tmp;
+    for (let row = 0; row < 8; row++) {
+      if (row !== col && (rows[row]! & (1 << col)) !== 0) {
+        rows[row] = rows[row]! ^ rows[col]!;
+      }
+    }
+  }
+  const inv = new Uint8Array(8);
+  for (let col = 0; col < 8; col++) {
+    for (let row = 0; row < 8; row++) {
+      if ((rows[row]! & (1 << (8 + col))) !== 0) {
+        inv[col] = inv[col]! | (1 << row);
+      }
+    }
+  }
+  return inv;
+}
+
+function decodeResponseKey(material: Uint8Array, p: ResponseKeyParams): Uint8Array {
+  if (material.length !== 240) {
+    throw new Error(`auth: expected 240B SPIM material, got ${material.length}`);
+  }
+  const encMat = material.subarray(176, 240);
+  const inverses: Uint8Array[] = [];
+  for (const mc of p.inputMatrixCodecs) {
+    const basis = mc.basisOffset.slice();
+    for (const col of mc.columns) {
+      if (col.sourceByte >= encMat.length) {
+        throw new Error("auth: invalid SPIM matrix source byte");
+      }
+      const img = applyLinear(col.columnMap, encMat[col.sourceByte]!);
+      for (let bit = 0; bit < 8; bit++) {
+        if (((col.rowMask >>> bit) & 1) !== 0) basis[bit] = basis[bit]! ^ img;
+      }
+    }
+    inverses.push(invertByteMap(basis));
+  }
+  const sched: Uint8Array[] = Array.from({ length: 11 }, () => new Uint8Array(16));
+  for (let pos = 0; pos < 176; pos++) {
+    const row = pos % 4;
+    const encoded = applyLinear(p.encodedKeyMaps[row]!, material[pos]!) ^ p.roundKeyMasks[pos]!;
+    const decoded = applyLinear(inverses[row]!, encoded);
+    sched[Math.floor(pos / 16)]![pos % 16] = applyLinear(p.decodedKeyMaps[row]!, decoded);
+  }
+  const expanded = expandAES128Key(sched[0]!);
+  for (let r = 0; r < 11; r++) {
+    for (let i = 0; i < 16; i++) {
+      if (expanded[r]![i] !== sched[r]![i]) {
+        throw new Error("auth: SPIM response round keys do not form an AES-128 schedule");
+      }
+    }
+  }
+  return sched[0]!;
+}
+
+function decodeSPIMMaterial(ct: Uint8Array, p: SpimParams): Uint8Array {
+  if (ct.length !== 240) {
+    throw new Error(`auth: expected 240B SPIM ciphertext, got ${ct.length}`);
+  }
+  let prev = p.iv;
+  const out = new Uint8Array(240);
+  for (let off = 0; off < 240; off += 16) {
+    const blk = ct.subarray(off, off + 16);
+    const pt = aesBlockDecrypt(p.key, blk);
+    for (let i = 0; i < 16; i++) out[off + i] = pt[i]! ^ prev[i]!;
+    prev = blk;
+  }
+  return out;
+}
+
+function provMixState(state: Uint8Array, distanceForward: boolean): void {
+  for (let i = 0; i < 1536; i++) {
+    let first: number;
+    let second: number;
+    let third: number;
+    if (distanceForward) {
+      first = state[(i + PROV_STATE_SIZE - 13) % PROV_STATE_SIZE]!;
+      second = state[(i + PROV_STATE_SIZE - 57) % PROV_STATE_SIZE]!;
+      third = state[(i + PROV_STATE_SIZE - 155) % PROV_STATE_SIZE]!;
+    } else {
+      const u = i >>> 0;
+      first = state[((u - 13) >>> 0) % PROV_STATE_SIZE]!;
+      second = state[((u - 57) >>> 0) % PROV_STATE_SIZE]!;
+      third = state[((u - 155) >>> 0) % PROV_STATE_SIZE]!;
+    }
+    const slot = i % PROV_STATE_SIZE;
+    const v = state[slot]!;
+    state[slot] =
+      ((v ^ provRotl8(first, 3)) + provRotl8(second, 5) - provRotl8(third, 7)) & 0xff;
+  }
+}
+
+function makeProvisioningHardwareSeed(hwHash: Uint8Array, params: Uint8Array): Uint8Array {
+  if (hwHash.length !== 20 || params.length !== 128) {
+    throw new Error("auth: expected 20B hardware hash and 128B params");
+  }
+  let lenSum = 43;
+  for (let i = 0; i < 146; i++) {
+    lenSum = (lenSum + 14 * (hwHash[i % 20]! % 177)) % 177;
+  }
+  const out = new Uint8Array(80 + lenSum).fill(0xe5);
+  const state = new Uint8Array(PROV_STATE_SIZE);
+  for (let i = 0; i < PROV_STATE_SIZE; i++) state[i] = hwHash[i % 20]!;
+  provMixState(state, true);
+  adjustHardwareSeed(state, out, params);
+  const size = out.length;
+  for (let i = 0; i < PROV_STATE_SIZE; i++) out[i % size] = out[i % size]! ^ state[i]!;
+  for (let i = 0; i < 256; i++) {
+    const first = out[(i + size - (7 % size)) % size]!;
+    const second = out[(i + size - (37 % size)) % size]!;
+    const third = out[(i + size - (177 % size)) % size]!;
+    out[i % size] =
+      out[i % size]! ^ provRotl8(first, 1) ^ provRotl8(second, 6) ^ provRotl8(third, 5);
+  }
+  for (let i = 0; i < size; i++) out[i] = (out[i]! - 0x92) & 0xff;
+  return out;
+}
+
+function mixProvisioningHardwareSeed(data: Uint8Array, params: Uint8Array): Uint8Array {
+  if (data.length < 80 || data.length > 256 || params.length !== 128) {
+    throw new Error("auth: expected 80..256B seed and 128B params");
+  }
+  const n = data.length;
+  let lenSum = 11;
+  for (let i = 0; i < n + 172; i++) {
+    const dec = (data[i % n]! + 0x92) & 0xff;
+    lenSum = (lenSum + 34 * (dec % 41)) % 41;
+  }
+  const out = new Uint8Array(20 + lenSum).fill(0x87);
+  const state = new Uint8Array(PROV_STATE_SIZE);
+  for (let i = 0; i < PROV_STATE_SIZE; i++) state[i] = (data[i % n]! + 0x92) & 0xff;
+  provMixState(state, false);
+  adjustHardwareMixer(state, out, params);
+  const size = out.length;
+  for (let i = 0; i < PROV_STATE_SIZE; i++) out[i % size] = out[i % size]! ^ state[i]!;
+  for (let i = 0; i < 256; i++) {
+    const u = i >>> 0;
+    const first = out[((u - 7) >>> 0) % size]!;
+    const second = out[((u - 37) >>> 0) % size]!;
+    const third = out[((u - 177) >>> 0) % size]!;
+    out[i % size] =
+      out[i % size]! ^ provRotl8(first, 1) ^ provRotl8(second, 6) ^ provRotl8(third, 5);
+  }
+  return out;
+}
+
+export function makeProvisioningHardwareDigest(hwHash: Uint8Array, params256?: Uint8Array): Uint8Array {
+  const params = params256 ?? parseProvStartParams().hardware.subarray(0, 256);
+  if (params.length !== 256) throw new Error("auth: expected 256B hardware params");
+  const seed = makeProvisioningHardwareSeed(hwHash, params.subarray(0, 128));
+  const mixed = mixProvisioningHardwareSeed(seed, params.subarray(128, 256));
+  return sha1(mixed);
+}
+
+function encryptProvInput(
+  data: Uint8Array,
+  key: Uint8Array,
+  iv: Uint8Array,
+  inputMask: Uint8Array,
+): Uint8Array {
+  if (data.length !== 32) throw new Error("auth: expected 32B provisioning input");
+  let prev: Uint8Array = iv.slice();
+  const out = new Uint8Array(32);
+  for (let off = 0; off < 32; off += 16) {
+    const blk = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) blk[i] = data[off + i]! ^ inputMask[i]! ^ prev[i]!;
+    prev = aesBlockEncrypt(key, blk);
+    out.set(prev, off);
+  }
+  return out;
+}
+
+function takeSelectorEntropy(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(32);
+  let n = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 0) {
+      out[n++] = bytes[i]!;
+      if (n === 32) return out;
+    }
+  }
+  throw new Error("auth: provisioning selector needs 32 nonzero random bytes");
+}
+
+function hasEndPacketFormat(pkt: Uint8Array): boolean {
+  if (![311, 375, 487, 503].includes(pkt.length)) return false;
+  const ver = u32be(pkt, 0);
+  const payloadSize = u32be(pkt, 20);
+  const marker = u32be(pkt, pkt.length - 31);
+  return ver === 4 && payloadSize === pkt.length - 55 && marker === PROV_PTM_MARKER;
+}
+
+function verifyEndPacket(pkt: Uint8Array, authKey: Uint8Array): boolean {
+  if (!hasEndPacketFormat(pkt)) return false;
+  const sum = sha1(pkt.subarray(4, pkt.length - 27));
+  const enc = aesBlockEncrypt(authKey, sum.subarray(0, 16));
+  const exp = new Uint8Array(20);
+  exp.set(enc, 0);
+  exp.set(sum.subarray(16, 20), 16);
+  let diff = 0;
+  for (let i = 0; i < 20; i++) diff |= exp[i]! ^ pkt[pkt.length - 27 + i]!;
+  return diff === 0;
+}
+
+export class StoreProvisioningSession {
+  private readonly challenge: Uint8Array;
+  private readonly startBody: Uint8Array;
+  private readonly packet: Uint8Array;
+
+  constructor(
+    challenge: Uint8Array,
+    selectorRandom: Uint8Array,
+    hwHash: Uint8Array,
+    entropy: BodyEntropy,
+    nonce: Uint8Array,
+    unixSeconds: number,
+  ) {
+    if (nonce.length !== 16 || hwHash.length !== 20) {
+      throw new Error("auth: nonce must be 16B and hardware_hash 20B");
+    }
+    if (
+      entropy.sessionRandom.length !== 32 ||
+      entropy.firstNonce.length !== 20 ||
+      entropy.secondNonce.length !== 20 ||
+      entropy.padding.length !== 12
+    ) {
+      throw new Error("auth: invalid bodyEntropy lengths");
+    }
+    if (challenge.length < PROV_CHALLENGE_MIN) {
+      throw new Error("auth: provisioning challenge truncated");
+    }
+    if (
+      u32be(challenge, 0) !== 4 ||
+      u32be(challenge, 4) !== 240 ||
+      u32be(challenge, 264) !== 52 ||
+      u32be(challenge, 268) !== 4
+    ) {
+      throw new Error("auth: unsupported provisioning challenge layout");
+    }
+
+    const start = parseProvStartParams();
+    const sourceKey = adiParamRequestData.subarray(988, 1004);
+    const sourceIV = adiParamRequestData.subarray(1004, 1020);
+    const selected = takeSelectorEntropy(selectorRandom);
+    const selIn = encryptProvInput(selected, sourceKey, sourceIV, new Uint8Array(16));
+    for (let i = 0; i < selIn.length; i++) {
+      selIn[i] = selIn[i]! ^ start.selector.inputMask[i % 16]!;
+    }
+    const encMat = encryptProvInput(
+      selIn,
+      start.selector.key,
+      start.selector.iv,
+      start.selector.inputMask,
+    );
+    const hwDigest = makeProvisioningHardwareDigest(hwHash, start.hardware.subarray(0, 256));
+    const hwEnc = aesBlockEncrypt(start.hardware.subarray(256, 272), hwDigest.subarray(0, 16));
+    const hwTag = new Uint8Array(20);
+    hwTag.set(hwEnc, 0);
+    hwTag.set(hwDigest.subarray(16, 20), 16);
+
+    const startBody = new Uint8Array(160);
+    putU32be(startBody, 0, 32);
+    startBody.set(encMat, 4);
+    putU32be(startBody, 36, 32);
+    startBody.set(entropy.sessionRandom, 40);
+    startBody.set(hwTag, 72);
+    startBody.set(entropy.firstNonce, 92);
+    startBody.set(entropy.secondNonce, 112);
+    putU64be(startBody, 132, 0xffffffffffffffffn); // dsid = -1
+    putU32be(startBody, 140, unixSeconds >>> 0);
+    putU32be(startBody, 144, 2); // platform = 2
+    startBody.set(entropy.padding, 148);
+
+    const material = decodeSPIMMaterial(challenge.subarray(8, 248), start.spim);
+    const respKey = decodeResponseKey(material, start.responseKey);
+
+    let prev: Uint8Array = nonce.slice();
+    const ct = new Uint8Array(144);
+    for (let off = 0; off < 144; off += 16) {
+      const blk = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) blk[i] = prev[i]! ^ startBody[off + i]!;
+      prev = aesBlockEncrypt(respKey, blk);
+      ct.set(prev, off);
+    }
+    const digParam = aesBlockDecrypt(start.digestKey, challenge.subarray(248, 264));
+    const tag = sha256(concat(ct, digParam, start.hashSuffix));
+
+    const pkt = new Uint8Array(PROV_STORE_PKT_LEN);
+    pkt[3] = 4;
+    pkt.set(nonce, 4);
+    pkt[23] = 144;
+    pkt.set(ct, 24);
+    pkt.set(tag, 168);
+    pkt.set(challenge.subarray(264, 324), 200);
+
+    this.challenge = challenge.slice();
+    this.startBody = startBody;
+    this.packet = pkt;
+  }
+
+  request(): Uint8Array {
+    return this.packet.slice();
+  }
+
+  finish(ptm: Uint8Array, trustKey: Uint8Array): DeviceProfileFile["state"] {
+    if (trustKey.length !== 16) throw new Error("auth: transport key must be 16 bytes");
+    const end = parseProvEndParams();
+    if (!verifyEndPacket(ptm, end.authKey)) {
+      throw new Error("auth: PTM packet framing or authentication is invalid");
+    }
+    const material = decodeSPIMMaterial(this.challenge.subarray(8, 248), end.spim);
+    const respKey = decodeResponseKey(material, end.responseKey);
+    const inter = aesBlockEncrypt(respKey, trustKey);
+    const payloadKey = aesBlockEncrypt(end.keyDerivationKey, inter);
+
+    const size = ptm.length - 55;
+    const payload = new Uint8Array(size);
+    let prev = ptm.subarray(4, 20);
+    for (let off = 0; off < size; off += 16) {
+      const blk = ptm.subarray(24 + off, 24 + off + 16);
+      const pt = aesBlockDecrypt(payloadKey, blk);
+      const n = Math.min(16, size - off);
+      for (let i = 0; i < n; i++) payload[off + i] = pt[i]! ^ prev[i]!;
+      prev = blk;
+    }
+    if (payload.length !== 320) {
+      throw new Error(`auth: unsupported store provisioning payload length ${payload.length}`);
+    }
+    if (u32be(payload, 0) !== 272 || u32be(payload, 276) !== 32) {
+      throw new Error("auth: unsupported store provisioning payload fields");
+    }
+    for (let i = 0; i < 32; i++) {
+      if (this.startBody[40 + i] !== payload[280 + i]) {
+        throw new Error("auth: store response belongs to a different start session");
+      }
+    }
+    return {
+      profile: PROFILE_STORE,
+      profile_data: toHex(this.startBody.subarray(72, 132)),
+      secondary: toHex(payload.subarray(4, 276)),
+      encrypted_seed: toHex(this.startBody.subarray(4, 36)),
+      extra_data: "0000000000000000",
+    };
+  }
+}
+
+export function decodePlistOrJSON(body: Uint8Array): PlistDict {
+  const txt = fromUtf8(body).trimStart();
+  if (!txt) throw new Error("auth: empty response body");
+  if (txt.startsWith("{")) {
+    return JSON.parse(txt) as PlistDict;
+  }
+  return plistDecodeDict(body);
+}
+
+export function extractBytesField(doc: PlistDict, key: string): Uint8Array {
+  const val = doc[key];
+  if (val === undefined) throw new Error(`auth: missing binary field "${key}"`);
+  if (val instanceof Uint8Array) return val;
+  if (typeof val === "string") {
+    let s = val.trim();
+    const rem = s.length % 4;
+    if (rem !== 0) s += "=".repeat(4 - rem);
+    return fromB64(s);
+  }
+  throw new Error(`auth: field "${key}" has unexpected type`);
+}
+
+function asDict(v: unknown): PlistDict | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array)
+    ? (v as PlistDict)
+    : undefined;
+}
+
+/**
+ * Performs live Apple Store ADI provisioning (Bag -> GSA lookup -> StartProvisioning -> EndProvisioning)
+ * and returns a ready-to-use DeviceProfileFile compatible with amcore-hiro-go device.json.
+ */
+export async function provisionStore(
+  http: HttpClient,
+  id: DeviceIdentity,
+  storefront = DEFAULT_STOREFRONT,
+  signal?: AbortSignal,
+): Promise<DeviceProfileFile> {
+  const sf = storefront || DEFAULT_STOREFRONT;
+  const hwHash = hardwareHashFromAndroidID(id.androidId);
+  const storeGUID = id.storeGuid || storeGUIDFromAndroidID(id.androidId);
+  const deviceID = id.deviceId || deviceIDFromAndroidID(id.androidId);
+  const now = new Date();
+  const clientTime = now.toISOString().replace(/\.\d{3}Z$/, "Z");
+
+  const adiHeaders: Record<string, string> = {
+    "User-Agent": DEFAULT_AGENT,
+    "Content-Type": "application/x-apple-plist",
+    "Accept-Language": "en-US",
+  };
+  const controlHeaders: Record<string, string> = {
+    "User-Agent": CONTROL_AGENT,
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-Mme-Device-Id": deviceID,
+    "X-Apple-I-MD-LU": toB64(utf8(deviceID)),
+    "X-Apple-Client-App-Name": "akd",
+    "X-Apple-I-Client-Time": clientTime,
+    "X-Apple-I-TimeZone": "UTC",
+    "X-Apple-Locale": "en_US",
+    "X-MMe-Client-Info": MAC_CLIENT_INFO,
+  };
+
+  // 1. Store Bag
+  const bagResp = await http.do({
+    method: "GET",
+    url: STORE_BAG_URL,
+    headers: adiHeaders,
+    signal,
+  });
+  if (bagResp.status !== 200) throw new Error(`auth: bag request failed (HTTP ${bagResp.status})`);
+  let bag = decodePlistOrJSON(bagResp.body);
+  const urlBag = asDict(bag.urlBag);
+  if (urlBag) bag = urlBag;
+  const finishURL = typeof bag["amd-finish-provisioning"] === "string" ? bag["amd-finish-provisioning"] : "";
+  if (!finishURL) throw new Error("auth: bag missing amd-finish-provisioning");
+
+  // 2. GSA Lookup
+  const lookupResp = await http.do({
+    method: "GET",
+    url: GSA_LOOKUP_URL,
+    headers: controlHeaders,
+    signal,
+  });
+  if (lookupResp.status !== 200) throw new Error(`auth: GSA lookup failed (HTTP ${lookupResp.status})`);
+  const lookup = decodePlistOrJSON(lookupResp.body);
+  const urls = asDict(lookup.urls);
+  const startURL = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
+  if (!startURL) throw new Error("auth: GSA lookup missing midStartProvisioning");
+
+  // 3. StartProvisioning
+  const emptyReq = utf8(plistEncode({ Header: {}, Request: {} }));
+  const startResp = await http.do({
+    method: "POST",
+    url: startURL,
+    headers: controlHeaders,
+    body: emptyReq,
+    signal,
+  });
+  if (startResp.status !== 200) {
+    throw new Error(`auth: start provisioning failed (HTTP ${startResp.status})`);
+  }
+  const startDoc = decodePlistOrJSON(startResp.body);
+  const started = asDict(startDoc.Response);
+  if (!started) throw new Error("auth: start provisioning missing Response");
+  const st = asDict(started.Status);
+  if (st && typeof st.ec === "number" && st.ec !== 0) {
+    throw new Error(`auth: start provisioning rejected (ec=${st.ec})`);
+  }
+  if (st && typeof st.ec === "bigint" && st.ec !== 0n) {
+    throw new Error(`auth: start provisioning rejected (ec=${st.ec.toString()})`);
+  }
+  const spim = extractBytesField(started, "spim");
+
+  const sess = new StoreProvisioningSession(
+    spim,
+    randomBytes(64),
+    hwHash,
+    {
+      sessionRandom: randomBytes(32),
+      firstNonce: randomBytes(20),
+      secondNonce: randomBytes(20),
+      padding: randomBytes(12),
+    },
+    randomBytes(16),
+    Math.floor(now.getTime() / 1000),
+  );
+
+  // 4. FinishProvisioning
+  const finishReq = utf8(
+    plistEncode({
+      clientData: toB64(sess.request()),
+      guid: storeGUID,
+    }),
+  );
+  const finishResp = await http.do({
+    method: "POST",
+    url: finishURL,
+    headers: adiHeaders,
+    body: finishReq,
+    signal,
+  });
+  if (finishResp.status !== 200) {
+    throw new Error(`auth: finish provisioning failed (HTTP ${finishResp.status})`);
+  }
+  const finished = decodePlistOrJSON(finishResp.body);
+  const trustKey = extractBytesField(finished, "transportKey");
+  const settingInfo = extractBytesField(finished, "settingInfo");
+  const state = sess.finish(settingInfo, trustKey);
+
+  return {
+    android_id: id.androidId,
+    device_id: deviceID,
+    store_guid: storeGUID,
+    guid: id.guid,
+    storefront: sf,
+    state,
+  };
+}

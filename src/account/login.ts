@@ -1,0 +1,327 @@
+// Pure-TS port of amcore-hiro-go/account/store.go (CookieJar, Bag, SAP, Store Login & 2FA).
+import { identityFromUsername } from "../fairplay/identity.js";
+import { header, headerValues, type HttpClient } from "../net/http.js";
+import { plistEncode, type PlistDict } from "../util/plist.js";
+import type { DeviceProfileFile, SessionCookie, StoreSessionFile } from "../store/types.js";
+import { utf8 } from "../util/bytes.js";
+import { machineIDHeaderFromState, otpHeaderFromState } from "./adi.js";
+import {
+  DEFAULT_AGENT,
+  DEFAULT_STOREFRONT,
+  STORE_BAG_URL,
+  decodePlistOrJSON,
+  provisionStore,
+} from "./provisioning.js";
+import { openSAPSession, type SAPSession } from "./sap.js";
+
+export class TwoFactorRequiredError extends Error {
+  constructor(message = "需要 6 位 Apple ID 双重认证验证码 (-22947)") {
+    super(message);
+    this.name = "TwoFactorRequiredError";
+  }
+}
+
+export class CookieJar {
+  private cookies: SessionCookie[] = [];
+
+  updateFromHeaders(rawURL: string, headers: Map<string, string[]>): void {
+    let u: URL;
+    try {
+      u = new URL(rawURL);
+    } catch {
+      return;
+    }
+    const host = u.hostname;
+    const path = u.pathname || "/";
+    const setCookies = headerValues({ headers }, "set-cookie");
+    for (const sc of setCookies) {
+      const parts = sc.split(";");
+      if (parts.length === 0) continue;
+      const first = parts[0]!.trim();
+      const eq = first.indexOf("=");
+      if (eq <= 0) continue;
+      const name = first.slice(0, eq).trim();
+      const value = first.slice(eq + 1).trim();
+      if (!name) continue;
+      const cookie: SessionCookie = { name, value, domain: host, path };
+      for (let i = 1; i < parts.length; i++) {
+        const attr = parts[i]!.trim();
+        const low = attr.toLowerCase();
+        if (low.startsWith("domain=")) {
+          cookie.domain = attr.slice(7).trim();
+        } else if (low.startsWith("path=")) {
+          cookie.path = attr.slice(5).trim();
+        } else if (low.startsWith("expires=")) {
+          const ts = Date.parse(attr.slice(8).trim());
+          if (!Number.isNaN(ts)) cookie.expires = Math.floor(ts / 1000);
+        } else if (low.startsWith("max-age=")) {
+          const secs = Number.parseInt(attr.slice(8).trim(), 10);
+          if (Number.isFinite(secs)) cookie.expires = Math.floor(Date.now() / 1000) + secs;
+        }
+      }
+      this.cookies = this.cookies.filter(
+        (existing) => existing.name !== cookie.name || existing.domain !== cookie.domain,
+      );
+      this.cookies.push(cookie);
+    }
+  }
+
+  headerFor(rawURL: string): string {
+    let u: URL;
+    try {
+      u = new URL(rawURL);
+    } catch {
+      return "";
+    }
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname || "/";
+    const now = Date.now() / 1000;
+    return this.cookies
+      .filter((c) => {
+        if (c.expires !== undefined && c.expires <= now) return false;
+        const dom = (c.domain || ".apple.com").replace(/^\./, "").toLowerCase();
+        if (host !== dom && !host.endsWith("." + dom)) return false;
+        return path.startsWith(c.path || "/");
+      })
+      .sort((a, b) => (b.path || "/").length - (a.path || "/").length)
+      .map((c) => `${c.name}=${c.value}`)
+      .join("; ");
+  }
+
+  all(): SessionCookie[] {
+    return this.cookies.map((c) => ({ ...c }));
+  }
+}
+
+function stringField(doc: PlistDict | undefined, key: string): string {
+  if (!doc) return "";
+  const v = doc[key];
+  if (typeof v === "string") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return String(Math.trunc(v));
+  if (typeof v === "bigint") return v.toString();
+  return "";
+}
+
+function asDict(v: unknown): PlistDict | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array)
+    ? (v as PlistDict)
+    : undefined;
+}
+
+function storefrontFromBag(bag: PlistDict): string {
+  const id = stringField(bag, "storeFrontId");
+  if (!id) return "";
+  return id + stringField(bag, "storefront-header-suffix");
+}
+
+export class StoreAuthClient {
+  private bag: PlistDict | null = null;
+  private sap: SAPSession | null = null;
+  private storefront: string;
+  private readonly userAgent = DEFAULT_AGENT;
+
+  private readonly http: HttpClient;
+  private readonly device: DeviceProfileFile;
+
+  constructor(http: HttpClient, device: DeviceProfileFile) {
+    this.http = http;
+    this.device = device;
+    this.storefront = device.storefront || "143441";
+  }
+
+  async loadBag(signal?: AbortSignal): Promise<PlistDict> {
+    if (this.bag) return this.bag;
+    const resp = await this.http.do({
+      method: "GET",
+      url: STORE_BAG_URL,
+      headers: { "User-Agent": this.userAgent },
+      signal,
+    });
+    if (resp.status !== 200) throw new Error(`auth: load bag HTTP ${resp.status}`);
+    let doc = decodePlistOrJSON(resp.body);
+    const ub = asDict(doc.urlBag);
+    if (ub) doc = ub;
+    const sf = storefrontFromBag(doc);
+    if (sf) this.storefront = sf;
+    this.bag = doc;
+    return doc;
+  }
+
+  baseHeaders(): Record<string, string> {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      "User-Agent": this.userAgent,
+      "Content-Type": "application/x-apple-plist",
+      "Accept-Language": "en-US",
+      "X-Apple-Store-Front": this.storefront,
+      "X-Apple-AMD-M": machineIDHeaderFromState(this.device.state),
+      "X-Apple-AMD": otpHeaderFromState(this.device.state, now),
+    };
+  }
+
+  async ensureSAP(signal?: AbortSignal): Promise<SAPSession> {
+    if (this.sap && this.sap.ready()) return this.sap;
+    const bag = await this.loadBag(signal);
+    const common = {
+      "User-Agent": this.userAgent,
+      "Content-Type": "application/x-apple-plist",
+      "Accept-Language": "en-US",
+    };
+    const sap = await openSAPSession(this.http, bag, common, signal);
+    this.sap = sap;
+    return sap;
+  }
+
+  async login(
+    email: string,
+    password: string,
+    opts?: {
+      twoFactorCode?: string;
+      onTwoFactorRequired?: () => Promise<string>;
+      onStage?: (stage: string) => void;
+      signal?: AbortSignal;
+    },
+  ): Promise<StoreSessionFile> {
+    if (!email || !password) throw new Error("请输入 Apple ID 邮箱和密码");
+    opts?.onStage?.("加载 Store 配置 (Bag)");
+    const bag = await this.loadBag(opts?.signal);
+    let authURL = typeof bag.authenticateAccount === "string" ? bag.authenticateAccount : "";
+    if (!authURL.startsWith("https://")) {
+      throw new Error("auth: bag missing authenticateAccount URL");
+    }
+
+    opts?.onStage?.("建立 FairPlay SAP 签名会话");
+    const sap = await this.ensureSAP(opts?.signal);
+    const guid = this.device.guid || this.device.store_guid;
+    if (!guid) throw new Error("auth: device missing guid");
+
+    const jar = new CookieJar();
+    let code = (opts?.twoFactorCode ?? "").replace(/\s+/g, "");
+    let retried = false;
+    let redirects = 0;
+
+    for (;;) {
+      const attempt = code || retried ? "2" : "1";
+      opts?.onStage?.(code ? "提交二次验证码" : "验证 Apple ID 登录");
+      const body = utf8(
+        plistEncode({
+          attempt,
+          appleId: email,
+          password: password + code,
+          rmp: "0",
+          createSession: "true",
+          why: "signIn",
+          guid,
+        }),
+      );
+      const hdrs = this.baseHeaders();
+      const cookieHdr = jar.headerFor(authURL);
+      if (cookieHdr) hdrs["Cookie"] = cookieHdr;
+      hdrs["X-Apple-ActionSignature"] = sap.base64Sign(body);
+
+      const resp = await this.http.do({
+        method: "POST",
+        url: authURL,
+        headers: hdrs,
+        body,
+        redirect: "manual",
+        signal: opts?.signal,
+      });
+      jar.updateFromHeaders(authURL, resp.headers);
+
+      if (resp.status === 302 || resp.status === 307) {
+        const loc = header(resp, "location");
+        redirects++;
+        if (!loc || redirects > 3) {
+          throw new Error("auth: invalid store authentication redirect");
+        }
+        authURL = loc.startsWith("/") ? new URL(loc, authURL).toString() : loc;
+        continue;
+      }
+      if (resp.status !== 200) {
+        throw new Error(`auth: store authentication HTTP ${resp.status}`);
+      }
+
+      const res = decodePlistOrJSON(resp.body);
+      const action = asDict(res.action);
+      const mAllowed = res["m-allowed"] === true;
+      const dsid = stringField(res, "dsPersonId");
+      const pwTok = stringField(res, "passwordToken");
+
+      if (mAllowed && stringField(action, "kind") === "SetUserAndReset" && dsid && pwTok) {
+        const sf =
+          header(resp, "x-set-apple-store-front") ||
+          header(resp, "x-apple-store-front") ||
+          this.storefront ||
+          DEFAULT_STOREFRONT;
+        return {
+          dsid,
+          passwordToken: pwTok,
+          storefront: sf,
+          cookies: jar.all(),
+          userAgent: this.userAgent,
+          guid,
+          machine_id: machineIDHeaderFromState(this.device.state),
+        };
+      }
+
+      const errCode = stringField(res, "errorCode");
+      const failure = stringField(res, "failureType");
+      const custMsg = stringField(res, "customerMessage");
+      if (errCode === "-22947" || (!failure && custMsg === "MZFinance.BadLogin.Configurator_message")) {
+        if (code) throw new Error("验证码无效或已过期 (-22947)");
+        if (!opts?.onTwoFactorRequired) throw new TwoFactorRequiredError();
+        const rawCode = await opts.onTwoFactorRequired();
+        const clean = rawCode.replace(/\s+/g, "");
+        if (!/^\d{6}$/.test(clean)) throw new Error("验证码必须为 6 位数字");
+        code = clean;
+        continue;
+      }
+      if (failure === "-5000" && !retried && !code) {
+        retried = true;
+        continue;
+      }
+      throw new Error(
+        `登录失败 (${custMsg || `failure=${failure || "-"} errorCode=${errCode || "-"}`})`,
+      );
+    }
+  }
+}
+
+export async function provisionAndLogin(
+  http: HttpClient,
+  email: string,
+  password: string,
+  opts?: {
+    existingDevice?: DeviceProfileFile | null;
+    twoFactorCode?: string;
+    onTwoFactorRequired?: () => Promise<string>;
+    onDeviceReady?: (device: DeviceProfileFile) => void;
+    onStage?: (stage: string) => void;
+    signal?: AbortSignal;
+  },
+): Promise<{ device: DeviceProfileFile; session: StoreSessionFile }> {
+  const cleanEmail = email.trim();
+  const id = identityFromUsername(cleanEmail);
+
+  let device = opts?.existingDevice ?? null;
+  if (!device || device.guid !== id.guid || !device.state?.secondary) {
+    opts?.onStage?.("创建确定性设备凭证 (Provisioning)");
+    device = await provisionStore(http, id, DEFAULT_STOREFRONT, opts?.signal);
+    opts?.onDeviceReady?.(device);
+  }
+
+  const authClient = new StoreAuthClient(http, device);
+  const session = await authClient.login(cleanEmail, password, {
+    twoFactorCode: opts?.twoFactorCode,
+    onTwoFactorRequired: opts?.onTwoFactorRequired,
+    onStage: opts?.onStage,
+    signal: opts?.signal,
+  });
+
+  // Sync resolved storefront back to device profile so exported device.json matches the account region.
+  if (session.storefront) {
+    device = { ...device, storefront: session.storefront };
+  }
+  return { device, session };
+}
