@@ -310,36 +310,52 @@ export class Downloader {
     });
 
     // Critical-path parallel prefetch: FairPlay keys + Cover art + TTML lyrics.
-    const fetchKeys = async (forceRefresh: boolean): Promise<FragmentKeyset> => {
+    const fetchKeys = async (forceRefresh: boolean): Promise<{ keyset: FragmentKeyset; byUri: Map<string, KeyIV> }> => {
       const byDescIndex = new Map<number, KeyIV>();
-      const uniqueUris = media.keys.length > 0 ? media.keys : [PREFETCH_KEY];
-      let firstKey: KeyIV | null = null;
-      let trackKeyIdx = 1;
-      for (const uri of uniqueUris) {
-        const fetched = await this.manager.key(trackId, uri, {
-          selector: opts.selector,
-          certUrl: stream.fpsCertUrl,
-          forceRefresh,
-          signal: opts.signal,
-          onTrace: opts.onTrace,
-        });
-        const kv: KeyIV = { key: fetched.key, iv: fetched.iv };
-        if (!firstKey) firstKey = kv;
-        if (uri === PREFETCH_KEY) {
-          byDescIndex.set(1, kv);
-        } else {
-          trackKeyIdx = Math.max(2, trackKeyIdx + 1);
-          byDescIndex.set(trackKeyIdx, kv);
-          // Most single-key VOD playlists index desc 1 to the active track key after sinf stripping.
-          if (uniqueUris.length === 2) byDescIndex.set(1, kv);
+      const byUri = new Map<string, KeyIV>();
+      const orderedUris = media.keys.length > 0 ? media.keys : [PREFETCH_KEY];
+      let lastKey: KeyIV | null = null;
+      for (let i = 0; i < orderedUris.length; i++) {
+        const uri = orderedUris[i]!;
+        let kv = byUri.get(uri);
+        if (!kv) {
+          const reqAdam = uri === PREFETCH_KEY ? "0" : trackId;
+          let fetched;
+          try {
+            fetched = await this.manager.key(reqAdam, uri, {
+              selector: opts.selector,
+              certUrl: stream.fpsCertUrl,
+              forceRefresh,
+              signal: opts.signal,
+              onTrace: opts.onTrace,
+            });
+          } catch (err) {
+            if (reqAdam === "0") {
+              fetched = await this.manager.key(trackId, uri, {
+                selector: opts.selector,
+                certUrl: stream.fpsCertUrl,
+                forceRefresh,
+                signal: opts.signal,
+                onTrace: opts.onTrace,
+              });
+            } else {
+              throw err;
+            }
+          }
+          kv = { key: fetched.key, iv: fetched.iv };
+          byUri.set(uri, kv);
         }
+        // 1-based sample_description_index matches media.keys order (sdi=1 -> PREFETCH_KEY, sdi=2 -> track key).
+        byDescIndex.set(i + 1, kv);
+        lastKey = kv;
       }
-      if (!firstKey) {
+      if (!lastKey) {
         throw new CoreError("crypto", "downloader.fetchKeys", `no FairPlay keys resolved for track ${trackId}`);
       }
-      // Prefer the non-prefetch track key as fallback when available.
-      const fallback = byDescIndex.get(trackKeyIdx) ?? firstKey;
-      return { byDescIndex, fallback, defaultDescIndex: 1 };
+      return {
+        keyset: { byDescIndex, fallback: lastKey, defaultDescIndex: 1 },
+        byUri,
+      };
     };
 
     const fetchCover = async (): Promise<Uint8Array | undefined> => {
@@ -380,9 +396,10 @@ export class Downloader {
       }
     };
 
-    const [initialKeys, cover, rawTtml] = await Promise.all([fetchKeys(false), fetchCover(), fetchLyrics()]);
+    const [initialKeysRes, cover, rawTtml] = await Promise.all([fetchKeys(false), fetchCover(), fetchLyrics()]);
 
-    let keys = initialKeys;
+    let keys = initialKeysRes.keyset;
+    let keysByUri = initialKeysRes.byUri;
     const checkPlausible = plausibilityChecker(stream.codec);
     const totalSegments = media.segments.length;
     let segmentsDone = 0;
@@ -441,15 +458,22 @@ export class Downloader {
     let verifiedFirst = false;
     for (let i = 0; i < encryptedSegments.length; i++) {
       const enc = encryptedSegments[i]!;
-      let dec = decryptFragmentDetailed(enc, keys, {
+      const segKeyUri = media.segments[i]?.keyURI;
+      const segKv = segKeyUri ? keysByUri.get(segKeyUri) : undefined;
+      const segKeys: FragmentKeyset = segKv ? { ...keys, fallback: segKv } : keys;
+      let dec = decryptFragmentDetailed(enc, segKeys, {
         extractSamples: !verifiedFirst && Boolean(checkPlausible),
         emitFragmentBytes: true,
       });
       if (!verifiedFirst && checkPlausible && dec.samples.length > 0) {
         verifiedFirst = true;
         if (!checkPlausible(dec.samples.map((s) => s.data))) {
-          keys = await fetchKeys(true);
-          dec = decryptFragmentDetailed(enc, keys, {
+          const refreshed = await fetchKeys(true);
+          keys = refreshed.keyset;
+          keysByUri = refreshed.byUri;
+          const retryKv = segKeyUri ? keysByUri.get(segKeyUri) : undefined;
+          const retryKeys: FragmentKeyset = retryKv ? { ...keys, fallback: retryKv } : keys;
+          dec = decryptFragmentDetailed(enc, retryKeys, {
             extractSamples: true,
             emitFragmentBytes: true,
           });

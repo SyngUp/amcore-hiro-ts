@@ -607,29 +607,45 @@ export class PlayerEngine {
   ): Promise<FragmentKeyset> {
     const media = stream.mediaPlaylist!;
     const byDescIndex = new Map<number, KeyIV>();
+    const byUri = new Map<string, KeyIV>();
     const uris = media.keys.length > 0 ? media.keys : [PREFETCH_KEY];
-    let first: KeyIV | null = null;
-    let idx = 1;
-    for (const uri of uris) {
-      const k = await this.manager.key(stream.id, uri, {
-        selector,
-        certUrl: stream.fpsCertUrl,
-        forceRefresh,
-        signal,
-        onTrace: this.onTrace,
-      });
-      const kv: KeyIV = { key: k.key, iv: k.iv };
-      if (!first) first = kv;
-      if (uri === PREFETCH_KEY) {
-        byDescIndex.set(1, kv);
-      } else {
-        idx = Math.max(2, idx + 1);
-        byDescIndex.set(idx, kv);
-        if (uris.length === 2) byDescIndex.set(1, kv);
+    let last: KeyIV | null = null;
+    for (let i = 0; i < uris.length; i++) {
+      const uri = uris[i]!;
+      let kv = byUri.get(uri);
+      if (!kv) {
+        const reqAdam = uri === PREFETCH_KEY ? "0" : stream.id;
+        let k;
+        try {
+          k = await this.manager.key(reqAdam, uri, {
+            selector,
+            certUrl: stream.fpsCertUrl,
+            forceRefresh,
+            signal,
+            onTrace: this.onTrace,
+          });
+        } catch (err) {
+          if (reqAdam === "0") {
+            k = await this.manager.key(stream.id, uri, {
+              selector,
+              certUrl: stream.fpsCertUrl,
+              forceRefresh,
+              signal,
+              onTrace: this.onTrace,
+            });
+          } else {
+            throw err;
+          }
+        }
+        kv = { key: k.key, iv: k.iv };
+        byUri.set(uri, kv);
       }
+      // 1-based sample_description_index matches media.keys order (sdi=1 -> PREFETCH_KEY, sdi=2 -> track key).
+      byDescIndex.set(i + 1, kv);
+      last = kv;
     }
-    if (!first) throw new CoreError("crypto", "player.fetchKeys", `no FairPlay keys for ${stream.id}`);
-    return { byDescIndex, fallback: byDescIndex.get(idx) ?? first, defaultDescIndex: 1 };
+    if (!last) throw new CoreError("crypto", "player.fetchKeys", `no FairPlay keys for ${stream.id}`);
+    return { byDescIndex, fallback: last, defaultDescIndex: 1 };
   }
 
   private recomputeSoundCheck(): void {
