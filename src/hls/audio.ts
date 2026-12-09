@@ -63,6 +63,7 @@ export interface ByteRange {
 export interface Segment {
   uri: string;
   keyURI: string;
+  keyIV?: string;
   mapURI: string;
   mapRange: ByteRange | null;
   byteRange: ByteRange | null;
@@ -159,6 +160,160 @@ export const atoi = (s: string | undefined): number => {
 export const firstNonEmpty = (...vals: (string | undefined)[]): string => vals.find((v) => v) ?? "";
 
 const alacGroupPattern = /^audio-alac-(?:stereo|mono)-(\d{5,6})-(\d{2})$/;
+const STRICT_ALAC_GROUP_RE = /^audio-alac-(?:(?:stereo|mono)-)?(\d+(?:\.\d+)?)-(16|20|24|32)$/i;
+
+export const AUDIO_GROUP_PREFIX = "audio-";
+const AUDIO_KEYWORD_TOKENS = new Set([
+  "alac", "aac", "he", "he2", "heaac", "xhe", "usac", "atmos", "ac3", "ec3", "eac3",
+  "mp3", "opus", "flac", "lpcm", "pcm", "dolby",
+  "mono", "stereo", "binaural", "downmix", "2ch", "6ch", "8ch", "5.1", "7.1",
+]);
+const AUDIO_DEPTH_TOKENS = new Set([16, 20, 24, 32]);
+const AUDIO_KHZ_RATES = new Set([32, 44, 44.1, 48, 88, 96, 176, 192]);
+
+/**
+ * Parses an `audio-alac-*` HLS group into `{ sampleRate, bitDepth }`.
+ * Supports both kHz tokens (`44`/`44.1`/`48`/`96`) and full Hz (`44100`..`192000`),
+ * enforcing 8 kHz–384 kHz and bit depth in {16, 20, 24, 32} (Hiro b116b0d).
+ */
+export function parseAlacAudioGroup(audioGroup: string): { sampleRate: number; bitDepth: number } | null {
+  if (typeof audioGroup !== "string") return null;
+  const m = STRICT_ALAC_GROUP_RE.exec(audioGroup.trim());
+  if (!m) return null;
+  let num = Number.parseFloat(m[1]!);
+  if (!Number.isFinite(num)) return null;
+  if (num === 44) num = 44.1;
+  const sampleRate = num < 1000 ? Math.round(num * 1000) : Math.trunc(num);
+  if (sampleRate < 8000 || sampleRate > 384000) return null;
+  return { sampleRate, bitDepth: Number.parseInt(m[2]!, 10) };
+}
+
+/** Returns true when `value` is a concrete `audio-*` HLS GROUP-ID rather than a tier alias. */
+export function isAudioGroupQuality(value: string): boolean {
+  return typeof value === "string" && value.trim().toLowerCase().startsWith(AUDIO_GROUP_PREFIX);
+}
+
+/**
+ * Validates an HLS `audio-*` GROUP-ID string (Hiro 808076c), returning the trimmed name
+ * or throwing an Error if malformed or out of range.
+ */
+export function validateAudioGroupName(group: string): string {
+  if (typeof group !== "string" || !group.trim()) {
+    throw new Error("hls: empty audio group name");
+  }
+  const name = group.trim();
+  const low = name.toLowerCase();
+  if (!low.startsWith(AUDIO_GROUP_PREFIX)) {
+    throw new Error(`hls: audio group name must start with "audio-": "${name}"`);
+  }
+  if (low.startsWith("audio-alac")) {
+    if (!parseAlacAudioGroup(name)) {
+      throw new Error(`hls: invalid ALAC audio group "${name}" (expected audio-alac-(stereo-)?<rate>-<16|20|24|32>)`);
+    }
+    return name;
+  }
+  const body = name.slice(AUDIO_GROUP_PREFIX.length);
+  const tokens = body.split("-");
+  if (!body || tokens.some((t) => !t)) {
+    throw new Error(`hls: invalid audio group syntax "${name}"`);
+  }
+  let sawNumeric = false;
+  let sawRate = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (AUDIO_KEYWORD_TOKENS.has(token.toLowerCase())) continue;
+    const num = Number(token);
+    if (!Number.isFinite(num)) {
+      throw new Error(`hls: unknown audio group token "${token}" in "${name}"`);
+    }
+    sawNumeric = true;
+    if (sawRate && AUDIO_DEPTH_TOKENS.has(num)) continue;
+    if (num >= 1000) {
+      if (num < 8000 || num > 384000) {
+        throw new Error(`hls: audio group sample rate out of range (8-384 kHz): ${num}`);
+      }
+      sawRate = true;
+      continue;
+    }
+    const hasLaterDepth = tokens.slice(i + 1).some((t) => AUDIO_DEPTH_TOKENS.has(Number(t)));
+    if (AUDIO_KHZ_RATES.has(num) && hasLaterDepth) {
+      if (num * 1000 < 8000 || num * 1000 > 384000) {
+        throw new Error(`hls: audio group sample rate out of range (8-384 kHz): ${num}`);
+      }
+      sawRate = true;
+      continue;
+    }
+    if (sawRate) {
+      throw new Error(`hls: audio group bit depth must be 16/20/24/32, got ${num}`);
+    }
+    if (num < 8 || num > 1536) {
+      throw new Error(`hls: audio group bitrate out of range (8-1536 kbps): ${num}`);
+    }
+  }
+  if (!sawNumeric) {
+    throw new Error(`hls: audio group name "${name}" must carry a rate/bitrate/depth token`);
+  }
+  return name;
+}
+
+const KNOWN_QUALITY_TIERS = new Set([
+  "auto",
+  "alac",
+  "hi-res",
+  "hires",
+  "lossless",
+  "high",
+  "efficient",
+  "atmos",
+  "atmos-headphones",
+  "atmos-speakers",
+  "ec3",
+  "ac3",
+  "aac",
+  "he",
+  "he-aac",
+  "heaac",
+  "xhe",
+  "xhe-aac",
+  "xheaac",
+  "usac",
+  "binaural",
+  "downmix",
+  "aac-binaural",
+  "aac-downmix",
+  "he-binaural",
+  "he-downmix",
+]);
+
+/**
+ * Validates a comma/whitespace-separated or array quality priority fallback chain
+ * (supports tier aliases and exact `audio-*` HLS group IDs; deduplicates in order).
+ */
+export function validateQualityPriority(spec: string | readonly string[] | undefined | null): string[] {
+  if (!spec) return [];
+  const rawParts = Array.isArray(spec)
+    ? spec.map((p) => String(p).trim())
+    : String(spec)
+        .trim()
+        .split(/[,\s]+/);
+  const out: string[] = [];
+  for (const part of rawParts) {
+    if (!part) continue;
+    let entry: string;
+    if (isAudioGroupQuality(part)) {
+      entry = validateAudioGroupName(part);
+    } else {
+      const low = part.toLowerCase();
+      const base = low.split("+")[0]!;
+      if (!KNOWN_QUALITY_TIERS.has(low) && !KNOWN_QUALITY_TIERS.has(base)) {
+        throw new Error(`hls: unknown quality tier "${part}"`);
+      }
+      entry = low;
+    }
+    if (!out.includes(entry)) out.push(entry);
+  }
+  return out;
+}
 
 const codecGroupPatterns: Record<string, RegExp[]> = {
   [Codec.ALAC]: [/^audio-alac-(?:stereo|mono)-\d{5,6}-\d{2}$/],
@@ -214,10 +369,16 @@ export function parseAudioMaster(body: string, baseURL: string): AudioVariant[] 
       let sampleRate = atoi(firstNonEmpty(extras["SAMPLE-RATE"], extras["sample_rate"], pending["SAMPLE-RATE"]));
       let bitDepth = atoi(firstNonEmpty(extras["BIT-DEPTH"], extras["bit_depth"], pending["BIT-DEPTH"]));
       if (sampleRate === 0 || bitDepth === 0) {
-        const m = alacGroupPattern.exec(audio);
-        if (m) {
-          if (sampleRate === 0) sampleRate = atoi(m[1]);
-          if (bitDepth === 0) bitDepth = atoi(m[2]);
+        const parsed = parseAlacAudioGroup(audio);
+        if (parsed) {
+          if (sampleRate === 0) sampleRate = parsed.sampleRate;
+          if (bitDepth === 0) bitDepth = parsed.bitDepth;
+        } else {
+          const m = alacGroupPattern.exec(audio);
+          if (m) {
+            if (sampleRate === 0) sampleRate = atoi(m[1]);
+            if (bitDepth === 0) bitDepth = atoi(m[2]);
+          }
         }
       }
       out.push({
@@ -235,7 +396,24 @@ export function parseAudioMaster(body: string, baseURL: string): AudioVariant[] 
   return out;
 }
 
+/**
+ * Exact-matches an HLS audio variant by its `AUDIO` GROUP-ID (Hiro 808076c).
+ * Throws CodecNotFoundError with available groups if absent (no silent fallback).
+ */
+export function selectAudioGroup(variants: AudioVariant[], groupId: string): AudioVariant {
+  const target = validateAudioGroupName(groupId);
+  const matches = variants.filter((v) => v.audio === target);
+  if (matches.length === 0) {
+    const available = [...new Set(variants.map((v) => v.audio).filter(Boolean))];
+    throw new CodecNotFoundError(`${target} (available: ${available.join(", ") || "none"})`);
+  }
+  return [...matches].sort((a, b) => b.bandwidth - a.bandwidth || b.sampleRate - a.sampleRate)[0]!;
+}
+
 export function selectAudioVariant(variants: AudioVariant[], codec: string, opts: SelectOptions = {}): AudioVariant {
+  if (isAudioGroupQuality(codec)) {
+    return selectAudioGroup(variants, codec);
+  }
   const canonical = normalizeAudioCodec(codec);
   const patterns = codecGroupPatterns[canonical];
   if (!patterns) throw new CodecNotFoundError(codec);
@@ -286,6 +464,7 @@ export function parseMediaPlaylist(body: string, baseURL: string): MediaPlaylist
     segments: [],
   };
   let currentKey = "";
+  let currentKeyIV = "";
   let currentMapURI = "";
   let currentMapRange: ByteRange | null = null;
   let pendingDur = 0;
@@ -312,11 +491,13 @@ export function parseMediaPlaylist(body: string, baseURL: string): MediaPlaylist
       const attrs = parseAttrs(line.slice("#EXT-X-KEY:".length));
       if ((attrs["METHOD"] ?? "").toUpperCase() === "NONE") {
         currentKey = "";
+        currentKeyIV = "";
         continue;
       }
       if (isFairPlayKey(attrs)) {
         const uri = attrs["URI"]!;
         currentKey = uri;
+        currentKeyIV = attrs["IV"] ?? "";
         if (!out.keys.includes(uri)) out.keys.push(uri);
       }
     } else if (line.startsWith("#EXT-X-MAP:")) {
@@ -373,6 +554,7 @@ export function parseMediaPlaylist(body: string, baseURL: string): MediaPlaylist
       out.segments.push({
         uri: segURI,
         keyURI: currentKey,
+        ...(currentKeyIV ? { keyIV: currentKeyIV } : {}),
         mapURI: currentMapURI,
         mapRange: currentMapRange,
         byteRange: pendingRange,

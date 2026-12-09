@@ -2,7 +2,15 @@
 import { sha1 } from "../crypto/sha1.js";
 import { concat, putU32be, u32be, utf8 } from "../util/bytes.js";
 import { cryptoRandom, type RandomSource } from "../util/rng.js";
-import { aesCbcDecrypt, aesCbcEncrypt, aesEcbDecrypt, aesEcbEncrypt, buildSessionKeyR1, buildTLLVStream } from "./primitives.js";
+import {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  aesEcbDecrypt,
+  aesEcbEncrypt,
+  buildSessionKeyR1,
+  buildTLLVStream,
+  type SpcTllvOptions,
+} from "./primitives.js";
 
 interface TLV {
   tag: number;
@@ -107,13 +115,29 @@ export interface BuiltSPC {
   };
 }
 
-export async function buildSPC(certBundle: Uint8Array, keyURI: string, adamID: bigint, rand: RandomSource = cryptoRandom): Promise<BuiltSPC> {
+export async function buildSPC(
+  certBundle: Uint8Array,
+  keyURI: string,
+  adamID: bigint,
+  rand: RandomSource = cryptoRandom,
+  tllvOptions?: SpcTllvOptions,
+): Promise<BuiltSPC> {
   const leaf = await selectLeafCert(certBundle);
   const r2 = rand(21);
   const skr = buildSessionKeyR1(r2, rand);
   const spck = rand(16);
   const dataIV = rand(16);
-  const t = buildTLLVStream(keyURI, adamID, rand, r2, skr.sessionKeyR1, skr.integrity, leaf.sha1);
+  const t = buildTLLVStream(
+    keyURI,
+    adamID,
+    rand,
+    r2,
+    skr.sessionKeyR1,
+    skr.integrity,
+    leaf.sha1,
+    undefined,
+    tllvOptions,
+  );
   const wrapped = new Uint8Array(await crypto.subtle.encrypt({ name: "RSA-OAEP" }, leaf.rsaKey!, spck as BufferSource));
   if (wrapped.length !== 256) throw new Error(`wrapped SPCK length ${wrapped.length}`);
   const payload = aesCbcEncrypt(spck, dataIV, t.stream);

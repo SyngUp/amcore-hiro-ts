@@ -9,11 +9,30 @@ import {
   isApiTokenFresh,
   type AMPTokens,
 } from "./account/amp-token.js";
+import { AuthoritativeClock } from "./account/clock.js";
 import { DEFAULT_AGENT, DEFAULT_STOREFRONT, STORE_BAG_URL, decodePlistOrJSON } from "./account/provisioning.js";
 import { openSAPSession, type SAPSession } from "./account/sap.js";
-import { classifySessionFailure, isDeviceLimitDoc, sessionExpiredError } from "./account/session-status.js";
+import {
+  ACCOUNT_FLAGS_ENDPOINT,
+  SUBSCRIPTION_STATUS_ENDPOINT,
+  classifySessionFailure,
+  evaluateSubscriptionStatus,
+  formatDispatchFailure,
+  isAmdClockRetryable,
+  isDeviceLimitDoc,
+  sessionExpiredError,
+  type SubscriptionStatus,
+} from "./account/session-status.js";
 import { listDeviceSlots, removeDeviceSlot, type DeviceSlotList } from "./account/slots.js";
-import { SYNC_TYPE_LEASE, SYNC_TYPE_TRACK, generateSBSync, machineID18FromGUID } from "./fairplay/primitives.js";
+import { normalizeSong, type CatalogSong } from "./ampapi/client.js";
+import { storefrontCountryCode } from "./ampapi/url.js";
+import {
+  SYNC_TYPE_LEASE,
+  SYNC_TYPE_TRACK,
+  generateSBSync,
+  machineID18FromGUID,
+  type SpcTllvOptions,
+} from "./fairplay/primitives.js";
 import { buildSPC, selectLeafCert, unwrapCKC } from "./fairplay/spc.js";
 import { createFairPlayKey, type FairPlayKey } from "./keystore.js";
 import {
@@ -36,11 +55,18 @@ import {
   RADIO_DEFAULT_EVENT,
   RADIO_FPS_URL,
   RADIO_KEY_SYSTEM,
+  RADIO_NEXT_TRACKS_URL_PREFIX,
   RADIO_PLAY_ASSETS_URL,
+  buildRadioLicensePayload,
   encodeRadioPlayParams,
   extractRadioCertUrl,
+  extractRadioLicenseCkc,
+  isAllowedRadioCertUrl,
+  isAllowedRadioKeyServer,
   isRadioKeyUri,
   normalizeStationId,
+  radioLicenseFormat,
+  validateRadioTrackLimit,
   type RadioAsset,
   type RadioStationInfo,
 } from "./radio.js";
@@ -196,6 +222,7 @@ export class Client {
   readonly directHttp?: HttpClient;
   readonly device: DeviceProfileFile;
   readonly session: StoreSessionFile;
+  readonly clock = new AuthoritativeClock();
   private readonly onSessionUpdated?: (session: StoreSessionFile) => Promise<void> | void;
 
   private bag?: PlistDict;
@@ -226,7 +253,7 @@ export class Client {
   }
 
   baseHeaders(): Record<string, string> {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.clock.nowSeconds();
     return {
       "User-Agent": this.userAgent,
       "Accept-Language": "en-US",
@@ -248,8 +275,12 @@ export class Client {
       },
       signal,
     });
+    this.clock.updateFromResponse(STORE_BAG_URL, resp.headers);
     if (resp.status !== 200) throw new Error(`amcore: load bag HTTP ${resp.status}`);
-    this.bag = decodePlistOrJSON(resp.body);
+    let doc = decodePlistOrJSON(resp.body);
+    const ub = asDict(doc.urlBag);
+    if (ub) doc = ub;
+    this.bag = doc;
     return this.bag;
   }
 
@@ -279,7 +310,9 @@ export class Client {
     headers["X-Token"] = this.session.passwordToken;
     const ck = cookieHeaderForUrl(this.session.cookies, url);
     if (ck) headers["Cookie"] = ck;
-    return this.http.do({ method, url, headers, body, signal });
+    const resp = await this.http.do({ method, url, headers, body, signal });
+    this.clock.updateFromResponse(url, resp.headers);
+    return resp;
   }
 
   async dispatch(
@@ -288,41 +321,53 @@ export class Client {
   ): Promise<DispatchResult> {
     const dsid = BigInt(String(this.session.dsid));
     const guid = this.effectiveGuid;
-    const pkt = generateSBSync(
-      dsid,
-      SYNC_TYPE_TRACK,
-      fromHex(this.device.state.profile_data),
-      machineID18FromGUID(guid),
-    );
-    const bodyText = plistEncode({
-      guid,
-      salableAdamId: adamId,
-      productType: "S",
-      pricingParameters: "SUBS",
-      price: "0",
-      sbsync: toB64(pkt),
-    });
-    const t0 = performance.now();
-    const resp = await this.storeRequest(
-      "POST",
-      DISPATCH_URL,
-      { "Content-Type": "application/x-apple-plist", Accept: "*/*" },
-      utf8(bodyText),
-      opts?.signal,
-    );
-    opts?.onTrace?.({
-      label: "dispatch",
-      url: DISPATCH_URL,
-      via: resp.via,
-      bytes: resp.body.byteLength,
-      elapsedMs: Math.round(performance.now() - t0),
-    });
-    if (resp.status !== 200) {
-      const sf = classifySessionFailure(resp.status);
-      if (sf) throw sessionExpiredError("client.dispatch", sf);
-      throw new Error(`subPlaybackDispatch HTTP ${resp.status}: ${fromUtf8(resp.body).slice(0, 240)}`);
+
+    const sendOnce = async (): Promise<PlistDict> => {
+      const pkt = generateSBSync(
+        dsid,
+        SYNC_TYPE_TRACK,
+        fromHex(this.device.state.profile_data),
+        machineID18FromGUID(guid),
+        undefined,
+        this.clock.nowSeconds(),
+      );
+      const bodyText = plistEncode({
+        guid,
+        salableAdamId: adamId,
+        productType: "S",
+        pricingParameters: "SUBS",
+        price: "0",
+        sbsync: toB64(pkt),
+      });
+      const t0 = performance.now();
+      const resp = await this.storeRequest(
+        "POST",
+        DISPATCH_URL,
+        { "Content-Type": "application/x-apple-plist", Accept: "*/*" },
+        utf8(bodyText),
+        opts?.signal,
+      );
+      opts?.onTrace?.({
+        label: "dispatch",
+        url: DISPATCH_URL,
+        via: resp.via,
+        bytes: resp.body.byteLength,
+        elapsedMs: Math.round(performance.now() - t0),
+      });
+      if (resp.status !== 200) {
+        const sf = classifySessionFailure(resp.status);
+        if (sf) throw sessionExpiredError("client.dispatch", sf);
+        throw new Error(`subPlaybackDispatch HTTP ${resp.status}: ${fromUtf8(resp.body).slice(0, 240)}`);
+      }
+      return plistDecodeDict(resp.body);
+    };
+
+    let doc = await sendOnce();
+    // Retry once on transient AMD-Action:subPlaybackDispatch* refusal after authoritative clock sync (Hiro b0d054a).
+    if (isAmdClockRetryable(doc as Record<string, unknown>)) {
+      doc = await sendOnce();
     }
-    const doc = plistDecodeDict(resp.body);
+
     if (isDeviceLimitDoc(doc as Record<string, unknown>)) {
       throw new CoreError("deviceLimitReached", "client.dispatch", "device slot limit reached (3058)", {
         failureType: "3058",
@@ -334,11 +379,13 @@ export class Client {
     const list = doc.songList;
     const first = Array.isArray(list) ? asDict(list[0]) : undefined;
     if (!first) {
-      throw new CoreError(
-        "unavailable",
-        "client.dispatch",
+      const formatted = formatDispatchFailure(
+        doc as Record<string, unknown>,
         `subPlaybackDispatch returned no songList (status=${String(doc.status)} failureType=${String(doc.failureType)})`,
       );
+      throw new CoreError("unavailable", "client.dispatch", formatted.message, {
+        failureType: formatted.diagnostic?.failureType,
+      });
     }
 
     let masterUrl = "";
@@ -359,7 +406,8 @@ export class Client {
       }
     }
     if (!masterUrl) {
-      throw new CoreError("unavailable", "client.dispatch", "subPlaybackDispatch returned no HLS playlist URL");
+      const formatted = formatDispatchFailure(doc as Record<string, unknown>);
+      throw new CoreError("unavailable", "client.dispatch", formatted.message);
     }
 
     const fpsCertUrl =
@@ -373,6 +421,113 @@ export class Client {
       raw: doc,
       inlineCkc: ckc ? fromB64(ckc) : undefined,
     };
+  }
+
+  /**
+   * Checks Apple Music subscription status: inspects cached session fields first (0 HTTP),
+   * and verifies online via Bag's `getSubscriptionStatusSrv` / `account-flags` when unknown or
+   * locally expired (trusting live Enabled / Family Sharing entitlements over stale expirationDate).
+   */
+  async checkSubscriptionStatus(opts?: {
+    allowOnline?: boolean;
+    signal?: AbortSignal;
+  }): Promise<SubscriptionStatus> {
+    const allowOnline = opts?.allowOnline ?? true;
+    const nowMs = Date.now();
+    let staleLocal: SubscriptionStatus | null = null;
+    if (this.session.subscriptionStatus || this.session.accountFlags) {
+      const local = evaluateSubscriptionStatus(
+        {
+          subscriptionStatus: this.session.subscriptionStatus,
+          accountFlags: this.session.accountFlags,
+        },
+        nowMs,
+        "session",
+      );
+      if (local.active === true || (local.active === false && local.state !== "expired")) {
+        return local;
+      }
+      if (local.active === false) staleLocal = local;
+    }
+    if (!allowOnline) {
+      return staleLocal ?? { state: "unknown", active: null, source: "session" };
+    }
+
+    let bag: PlistDict;
+    try {
+      bag = await this.loadBag(opts?.signal);
+    } catch (err) {
+      if (staleLocal) return staleLocal;
+      return {
+        state: "unavailable",
+        active: null,
+        source: "bag",
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    for (const ep of [SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT]) {
+      const rawUrl = asStr(bag[ep]);
+      if (!rawUrl || !rawUrl.startsWith("https://")) continue;
+      let resp: HttpResponse;
+      try {
+        resp = await this.storeRequest(
+          "GET",
+          rawUrl,
+          { Accept: "application/json, text/xml, */*" },
+          undefined,
+          opts?.signal,
+        );
+      } catch {
+        continue;
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        const sf = classifySessionFailure(resp.status);
+        throw sessionExpiredError(`client.checkSubscriptionStatus(${ep})`, sf ?? { expired: true, reason: `HTTP ${resp.status}`, httpStatus: resp.status });
+      }
+      if (resp.status !== 200 || resp.body.byteLength === 0) continue;
+      let doc: PlistDict;
+      try {
+        doc = decodePlistOrJSON(resp.body);
+      } catch {
+        continue;
+      }
+      const sf = classifySessionFailure(resp.status, doc as Record<string, unknown>);
+      if (sf) throw sessionExpiredError(`client.checkSubscriptionStatus(${ep})`, sf);
+
+      const evaluated = evaluateSubscriptionStatus(doc as Record<string, unknown>, nowMs, ep);
+      if (evaluated.active !== null) {
+        if (evaluated.active) {
+          this.session.subscriptionStatus = doc as Record<string, unknown>;
+          await this.onSessionUpdated?.(this.session);
+        }
+        return evaluated;
+      }
+      if (ep === ACCOUNT_FLAGS_ENDPOINT && asDict(doc.accountFlags)) {
+        this.session.accountFlags = doc.accountFlags as Record<string, unknown>;
+        await this.onSessionUpdated?.(this.session);
+        return { ...evaluated, state: "account_ok" };
+      }
+    }
+
+    return staleLocal ?? { state: "unavailable", active: null, source: "none", reason: "subscription endpoint unavailable" };
+  }
+
+  /** Online session validity check (Hiro `session check`). */
+  async checkSession(signal?: AbortSignal): Promise<{ valid: boolean; subscription: SubscriptionStatus; reason?: string }> {
+    try {
+      const subscription = await this.checkSubscriptionStatus({ allowOnline: true, signal });
+      return { valid: true, subscription };
+    } catch (err) {
+      if (err instanceof CoreError && err.code === "sessionExpired") {
+        return {
+          valid: false,
+          subscription: { state: "session_expired", active: null, reason: err.message },
+          reason: err.message,
+        };
+      }
+      throw err;
+    }
   }
 
   async fpsCertificate(
@@ -397,10 +552,15 @@ export class Client {
   async fetchKey(
     adamId: string,
     keyUri: string,
-    opts?: { certUrl?: string; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
+    opts?: {
+      certUrl?: string;
+      tllvOptions?: SpcTllvOptions;
+      signal?: AbortSignal;
+      onTrace?: (entry: RouteTraceEntry) => void;
+    },
   ): Promise<FairPlayKey> {
     const cert = await this.fpsCertificate(opts?.certUrl, opts);
-    const spc = await buildSPC(cert, keyUri, BigInt(adamId || "0"));
+    const spc = await buildSPC(cert, keyUri, BigInt(adamId || "0"), undefined, opts?.tllvOptions);
     const payload = JSON.stringify({
       guid: this.effectiveGuid,
       offline: "true",
@@ -591,14 +751,18 @@ export class Client {
     };
   }
 
-  // --- Live Radio Linear FairPlay ---
+  // --- Radio (All Station Kinds: Live, VOD Episode, Next-Tracks, Video) ---
 
-  private async androidAmpGet(rawUrl: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  private async androidAmpRequest(
+    method: string,
+    rawUrl: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     assertAllowedCredentialURL(rawUrl);
     for (let attempt = 0; attempt < 2; attempt++) {
       const tokens = await this.ampTokens(attempt > 0, signal);
       const resp = await this.http.do({
-        method: "GET",
+        method,
         url: rawUrl,
         headers: {
           Authorization: `Bearer ${tokens.apiToken}`,
@@ -615,11 +779,11 @@ export class Client {
     throw new CoreError("sessionExpired", "client.radioAmp", "radio AMP authentication failed");
   }
 
-  async radioStation(stationInput: string, storefront = "us", signal?: AbortSignal): Promise<RadioStationInfo> {
+  async radioStation(stationInput: string, storefront = "", signal?: AbortSignal): Promise<RadioStationInfo> {
     const { stationId, storefront: urlSf } = normalizeStationId(stationInput);
-    const sf = (storefront.trim().toLowerCase() || urlSf || "us").slice(0, 2);
-    const url = `https://amp-api.music.apple.com/v1/catalog/${encodeURIComponent(sf)}/stations/${encodeURIComponent(stationId)}`;
-    const doc = await this.androidAmpGet(url, signal);
+    const sf = storefrontCountryCode(storefront || urlSf || this.storefront, "us");
+    const url = `https://amp-api.music.apple.com/v1/catalog/${encodeURIComponent(sf)}/stations/${encodeURIComponent(stationId)}?include=radio-show`;
+    const doc = await this.androidAmpRequest("GET", url, signal);
     const data = Array.isArray(doc.data) ? doc.data : [];
     const entry = data[0] as Record<string, unknown> | undefined;
     const attrs = entry?.attributes as Record<string, unknown> | undefined;
@@ -628,6 +792,13 @@ export class Client {
       throw new CoreError("unavailable", "client.radioStation", `radio station ${stationId} missing playParams`);
     }
     const art = attrs.artwork as Record<string, unknown> | undefined;
+    const airTime = attrs.airTime as Record<string, unknown> | undefined;
+    const rels = entry.relationships as Record<string, unknown> | undefined;
+    const showData = Array.isArray((rels?.["radio-show"] as Record<string, unknown> | undefined)?.data)
+      ? ((rels!["radio-show"] as Record<string, unknown>).data as Record<string, unknown>[])
+      : [];
+    const showAttrs = showData[0]?.attributes as Record<string, unknown> | undefined;
+
     return {
       stationId: typeof entry.id === "string" && entry.id ? entry.id : stationId,
       name: typeof attrs.name === "string" ? attrs.name : stationId,
@@ -641,29 +812,107 @@ export class Client {
       supportedDrms: Array.isArray(attrs.supportedDrms)
         ? attrs.supportedDrms.filter((d): d is string => typeof d === "string")
         : undefined,
+      streamingRadioSubtype: typeof attrs.streamingRadioSubType === "string" ? attrs.streamingRadioSubType : undefined,
+      mediaKind: typeof attrs.mediaKind === "string" ? attrs.mediaKind : undefined,
+      durationMs: asNum(attrs.durationInMillis),
+      airTimeStart: typeof airTime?.start === "string" ? airTime.start : undefined,
+      airTimeEnd: typeof airTime?.end === "string" ? airTime.end : undefined,
+      showName:
+        (typeof showAttrs?.name === "string" ? showAttrs.name : typeof showAttrs?.shortName === "string" ? showAttrs.shortName : "") ||
+        undefined,
+      showHost: typeof showAttrs?.showHostName === "string" ? showAttrs.showHostName : undefined,
+      episodeNumber: asNum(attrs.episodeNumber),
+      requiresSubscription: typeof attrs.requiresSubscription === "boolean" ? attrs.requiresSubscription : undefined,
     };
   }
 
-  async radioPlayAsset(playParams: Record<string, unknown>, signal?: AbortSignal): Promise<RadioAsset> {
+  /** Fetches queued tracks from a dynamic tracks-based radio station (`/v1/me/stations/next-tracks/{id}`). */
+  async radioStationNextTracks(
+    stationInput: string,
+    opts?: { limit?: number; signal?: AbortSignal },
+  ): Promise<CatalogSong[]> {
+    const { stationId } = normalizeStationId(stationInput);
+    const limit = validateRadioTrackLimit(opts?.limit ?? 10);
+    const collected: CatalogSong[] = [];
+    const seen = new Set<string>();
+    let emptyRounds = 0;
+
+    while (collected.length < limit) {
+      const batch = Math.min(10, limit - collected.length);
+      const url = `${RADIO_NEXT_TRACKS_URL_PREFIX}${encodeURIComponent(stationId)}?limit=${batch}`;
+      const doc = await this.androidAmpRequest("POST", url, opts?.signal);
+      const items = Array.isArray(doc.data) ? doc.data : [];
+      let added = 0;
+      for (const item of items) {
+        const s = normalizeSong(item);
+        if (s && !seen.has(s.id)) {
+          seen.add(s.id);
+          collected.push(s);
+          added++;
+          if (collected.length >= limit) break;
+        }
+      }
+      if (added === 0) {
+        emptyRounds++;
+        if (emptyRounds >= 2) break;
+      } else {
+        emptyRounds = 0;
+      }
+    }
+    if (collected.length === 0) {
+      throw new CoreError("unavailable", "client.radioStationNextTracks", `radio next-tracks returned no playable tracks for ${stationId}`);
+    }
+    return collected;
+  }
+
+  async radioPlayAsset(
+    playParams: Record<string, unknown>,
+    opts?: { allowedKeyServers?: readonly string[]; signal?: AbortSignal } | AbortSignal,
+  ): Promise<RadioAsset> {
     if (Object.keys(playParams).length === 0) throw new Error("amcore: empty radio playParams");
+    const signal = opts instanceof AbortSignal ? opts : opts?.signal;
+    const allowedKeyServers = opts instanceof AbortSignal ? undefined : opts?.allowedKeyServers;
     const targetUrl = `${RADIO_PLAY_ASSETS_URL}?${encodeRadioPlayParams(playParams)}`;
-    const doc = await this.androidAmpGet(targetUrl, signal);
+    const doc = await this.androidAmpRequest("GET", targetUrl, signal);
     const results = doc.results as Record<string, unknown> | undefined;
     const assets = (Array.isArray(results?.assets) ? results.assets : Array.isArray(doc.assets) ? doc.assets : []) as Record<string, unknown>[];
     const asset = assets[0];
     if (!asset) throw new CoreError("unavailable", "client.radioPlayAsset", "radio play/assets returned no playable assets");
     const hlsUrl = (typeof asset.url === "string" ? asset.url : typeof asset.hlsUrl === "string" ? asset.hlsUrl : "").trim();
     const keyServerUrl = typeof asset.keyServerUrl === "string" ? asset.keyServerUrl.trim() : "";
-    const certUrl = extractRadioCertUrl(asset);
+    let certUrl = extractRadioCertUrl(asset);
+    const rawQp = asDict(asset.keyServerQueryParameters);
+
     if (!hlsUrl.startsWith("https://")) throw new Error("amcore: radio play/assets returned no valid HLS URL");
-    if (keyServerUrl !== RADIO_FPS_URL) throw new Error(`amcore: unsupported radio key server "${keyServerUrl}"`);
-    if (!certUrl.startsWith("https://")) throw new Error("amcore: radio play/assets returned no valid FPS cert URL");
-    return { hlsUrl, keyServerUrl, certUrl, raw: { ...asset } };
+
+    let hasDrm = true;
+    if (keyServerUrl) {
+      if (!isAllowedRadioKeyServer(keyServerUrl, allowedKeyServers)) {
+        throw new Error(`amcore: unsupported radio key server "${keyServerUrl}"`);
+      }
+      if (!isAllowedRadioCertUrl(certUrl)) {
+        throw new Error("amcore: radio play/assets returned no valid FPS cert URL");
+      }
+    } else if (playParams.hasDrm === false) {
+      hasDrm = false;
+      certUrl = "";
+    } else {
+      throw new Error(`amcore: unsupported radio key server ""`);
+    }
+
+    return {
+      hlsUrl,
+      keyServerUrl,
+      certUrl,
+      hasDrm,
+      keyServerQueryParameters: rawQp ? { ...rawQp } : undefined,
+      raw: { ...asset },
+    };
   }
 
   async radioCertificate(certUrl: string, signal?: AbortSignal): Promise<Uint8Array> {
     const trimmed = certUrl.trim();
-    if (!trimmed.startsWith("https://")) throw new Error("amcore: radio FPS cert URL must be https");
+    if (!isAllowedRadioCertUrl(trimmed)) throw new Error("amcore: radio FPS cert URL must be an allowed https endpoint");
     const cached = this.radioCerts.get(trimmed);
     if (cached) return cached;
     const resp = await fetchDirectWithFallback({
@@ -685,25 +934,38 @@ export class Client {
   async fetchRadioKey(
     keyUri: string,
     certUrlOrDer: string | Uint8Array,
-    opts?: { keyServerUrl?: string; event?: string; signal?: AbortSignal },
+    opts?: {
+      keyServerUrl?: string;
+      event?: string;
+      stationId?: string;
+      queryParameters?: Record<string, unknown>;
+      allowedKeyServers?: readonly string[];
+      signal?: AbortSignal;
+    },
   ): Promise<FairPlayKey> {
-    if (!isRadioKeyUri(keyUri)) {
+    const keyServerUrl = opts?.keyServerUrl?.trim() || RADIO_FPS_URL;
+    if (!isAllowedRadioKeyServer(keyServerUrl, opts?.allowedKeyServers)) {
+      throw new Error(`amcore: unsupported radio key server "${keyServerUrl}"`);
+    }
+    const isLinearEndpoint = keyServerUrl.endsWith("/v1/radio/streaming-key-delivery");
+    if (isLinearEndpoint && !isRadioKeyUri(keyUri)) {
       throw new Error(`amcore: radio key URI must start with skd://linear/`);
     }
-    const keyServerUrl = opts?.keyServerUrl?.trim() || RADIO_FPS_URL;
-    if (keyServerUrl !== RADIO_FPS_URL) {
-      throw new Error(`amcore: unsupported radio key server "${keyServerUrl}"`);
+    if (!keyUri.startsWith("skd://")) {
+      throw new Error(`amcore: radio key URI must start with skd://`);
     }
     const certDer =
       certUrlOrDer instanceof Uint8Array
         ? certUrlOrDer
         : await this.radioCertificate(certUrlOrDer, opts?.signal);
     const spc = await buildSPC(certDer, keyUri, 0n);
-    const payload = JSON.stringify({
-      challenge: toB64(spc.data),
-      uri: keyUri,
-      "key-system": RADIO_KEY_SYSTEM,
-      event: opts?.event?.trim() || RADIO_DEFAULT_EVENT,
+    const fmt = radioLicenseFormat(keyServerUrl);
+    const payload = buildRadioLicensePayload(spc.data, keyUri, {
+      keyServerUrl,
+      event: opts?.event,
+      keySystem: RADIO_KEY_SYSTEM,
+      stationId: opts?.stationId,
+      queryParameters: opts?.queryParameters,
     });
     const resp = await this.storeRequest(
       "POST",
@@ -718,18 +980,9 @@ export class Client {
       throw new Error(`amcore: radio streaming-key-delivery HTTP ${resp.status}`);
     }
     const doc = JSON.parse(fromUtf8(resp.body)) as Record<string, unknown>;
-    if (typeof doc.status === "number" && doc.status !== 0) {
-      const sf = classifySessionFailure(resp.status, doc);
-      if (sf) throw sessionExpiredError("client.fetchRadioKey", sf);
-      throw new CoreError(
-        "unavailable",
-        "client.fetchRadioKey",
-        `radio streaming-key-delivery rejected SPC (status=${doc.status} errorCode=${String(doc.errorCode)})`,
-      );
-    }
-    const encoded = (typeof doc.license === "string" ? doc.license : typeof doc.ckc === "string" ? doc.ckc : "").trim();
-    if (!encoded) throw new Error("amcore: radio streaming-key-delivery returned no license CKC");
-    const ckc = fromB64(encoded);
+    const sf = classifySessionFailure(resp.status, doc);
+    if (sf) throw sessionExpiredError("client.fetchRadioKey", sf);
+    const ckc = extractRadioLicenseCkc(doc, fmt);
     const unwrapped = unwrapCKC(ckc, spc.materials.r1, spc.materials.antiReplaySeed, spc.materials.sk);
     return createFairPlayKey(unwrapped.key, unwrapped.iv, keyUri, ckc);
   }

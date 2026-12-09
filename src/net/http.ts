@@ -70,6 +70,227 @@ export class HttpStatusError extends Error {
   }
 }
 
+export class StreamIdleTimeoutError extends Error {
+  readonly retryable = true;
+  readonly idleTimeoutMs: number;
+
+  constructor(idleTimeoutMs: number, message?: string) {
+    super(message ?? `net: stream stalled with no data for ${idleTimeoutMs}ms`);
+    this.name = "StreamIdleTimeoutError";
+    this.idleTimeoutMs = idleTimeoutMs;
+  }
+}
+
+export class StreamRangeError extends Error {
+  readonly retryable = false;
+  readonly startOffset: number;
+  readonly status: number;
+
+  constructor(startOffset: number, status: number, message?: string) {
+    super(message ?? `net: server ignored Range request from offset ${startOffset} (HTTP ${status})`);
+    this.name = "StreamRangeError";
+    this.startOffset = startOffset;
+    this.status = status;
+  }
+}
+
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 30_000;
+
+/**
+ * Wraps a ReadableStream<Uint8Array> with an inactivity watchdog that aborts
+ * and throws StreamIdleTimeoutError when no bytes arrive within idleTimeoutMs.
+ */
+export function streamWithIdleTimeout(
+  source: ReadableStream<Uint8Array>,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  if (!(idleTimeoutMs > 0) || !Number.isFinite(idleTimeoutMs)) return source;
+  const reader = source.getReader();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (signal?.aborted) {
+        clear();
+        await reader.cancel(signal.reason).catch(() => {});
+        controller.error(signal.reason ?? new Error("net: aborted"));
+        return;
+      }
+      let timeoutErr: StreamIdleTimeoutError | null = null;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timeoutErr = new StreamIdleTimeoutError(idleTimeoutMs);
+          reject(timeoutErr);
+          void reader.cancel(timeoutErr).catch(() => {});
+        }, idleTimeoutMs);
+      });
+      try {
+        const res = await Promise.race([reader.read(), timeoutPromise]);
+        clear();
+        if (timeoutErr) throw timeoutErr;
+        if (res.done) {
+          controller.close();
+          return;
+        }
+        if (res.value && res.value.byteLength > 0) {
+          controller.enqueue(res.value);
+        }
+      } catch (err) {
+        clear();
+        if (!timeoutErr) {
+          await reader.cancel(err).catch(() => {});
+        }
+        controller.error(timeoutErr ?? err);
+      }
+    },
+    async cancel(reason) {
+      clear();
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+export interface StreamBytesOptions {
+  client: StreamingHttpClient | HttpClient;
+  url: string;
+  start?: number;
+  end?: number;
+  headers?: Record<string, string>;
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Streams bytes from `url` starting at `start` (using HTTP `Range`) with an idle watchdog.
+ * - HTTP 416 yields nothing (EOF already reached).
+ * - Non-206 when `start > 0` throws StreamRangeError so resume never corrupts output.
+ */
+export async function* streamBytesFromOffset(opts: StreamBytesOptions): AsyncGenerator<Uint8Array> {
+  const start = opts.start ?? 0;
+  if (!Number.isInteger(start) || start < 0) {
+    throw new Error(`net: invalid start offset ${start}`);
+  }
+  if (opts.end !== undefined && (!Number.isInteger(opts.end) || opts.end < start)) {
+    throw new Error(`net: invalid end offset ${opts.end}`);
+  }
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  const hasAcceptEncoding = Object.keys(headers).some((k) => k.toLowerCase() === "accept-encoding");
+  if (!hasAcceptEncoding) headers["Accept-Encoding"] = "identity";
+  if (start > 0 || opts.end !== undefined) {
+    headers["Range"] = opts.end !== undefined ? `bytes=${start}-${opts.end}` : `bytes=${start}-`;
+  }
+
+  const idleMs = opts.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+  if ("stream" in opts.client && typeof opts.client.stream === "function") {
+    const resp = await opts.client.stream({
+      method: "GET",
+      url: opts.url,
+      headers,
+      signal: opts.signal,
+    });
+    if (resp.status === 416) {
+      await resp.body.cancel().catch(() => {});
+      return;
+    }
+    if (start > 0 && resp.status !== 206) {
+      await resp.body.cancel().catch(() => {});
+      throw new StreamRangeError(start, resp.status);
+    }
+    if (resp.status !== 200 && resp.status !== 206) {
+      await resp.body.cancel().catch(() => {});
+      throw new HttpStatusError(resp.status, opts.url, "stream");
+    }
+    const guarded = streamWithIdleTimeout(resp.body, idleMs, opts.signal);
+    const reader = guarded.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return;
+  }
+
+  const resp = await opts.client.do({
+    method: "GET",
+    url: opts.url,
+    headers,
+    signal: opts.signal,
+  });
+  if (resp.status === 416) return;
+  if (start > 0 && resp.status !== 206) {
+    throw new StreamRangeError(start, resp.status);
+  }
+  if (resp.status !== 200 && resp.status !== 206) {
+    throw new HttpStatusError(resp.status, opts.url, "stream");
+  }
+  if (resp.body.byteLength > 0) yield resp.body;
+}
+
+export interface RetryOptions {
+  retries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  isRetryable?: (err: unknown) => boolean;
+}
+
+function defaultRetryableError(err: unknown): boolean {
+  if (err instanceof StreamIdleTimeoutError) return true;
+  if (err instanceof StreamRangeError) return false;
+  if (err instanceof HttpStatusError) {
+    return err.status === 408 || err.status === 429 || err.status >= 500;
+  }
+  return true;
+}
+
+/**
+ * Runs an idempotent GET/fetch operation with bounded exponential backoff retries.
+ */
+export async function withConservativeRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: RetryOptions = {},
+): Promise<T> {
+  const maxRetries = Math.max(0, Math.trunc(opts.retries ?? 2));
+  const baseDelayMs = Math.max(10, opts.baseDelayMs ?? 250);
+  const maxDelayMs = Math.max(baseDelayMs, opts.maxDelayMs ?? 4_000);
+  const check = opts.isRetryable ?? defaultRetryableError;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("net: aborted");
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (opts.signal?.aborted || attempt >= maxRetries || !check(err)) throw err;
+      const waitMs = Math.min(maxDelayMs, baseDelayMs * (1 << attempt));
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          opts.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, waitMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(opts.signal?.reason ?? new Error("net: aborted"));
+        };
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+  throw lastErr;
+}
+
 export const DEFAULT_APPLE_CREDENTIAL_SUFFIXES = [".apple.com", ".itunes.apple.com", ".mzstatic.com"] as const;
 
 /**

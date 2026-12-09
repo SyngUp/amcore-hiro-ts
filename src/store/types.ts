@@ -41,6 +41,9 @@ export interface StoreSessionFile {
   userAgent?: string;
   guid?: string;
   machine_id?: string;
+  // Optional subscription & account metadata cached from Store login / status probes (Hiro-compatible)
+  subscriptionStatus?: Record<string, unknown>;
+  accountFlags?: Record<string, unknown>;
   // AMP token cache fields (compatible with amcore-hiro-go/account/amp_token.go)
   apiToken?: string;
   apiTokenExpiresAt?: number;

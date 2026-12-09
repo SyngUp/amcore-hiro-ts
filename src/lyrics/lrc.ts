@@ -203,3 +203,45 @@ export function formatPlainText(doc: LyricsDocument | null): string {
     .filter((t) => t !== "")
     .join("\n");
 }
+
+export const LYRICS_FORMATS = ["plain", "txt", "lrc", "elrc", "karaoke", "srt", "ttml"] as const;
+export type LyricsFormat = (typeof LYRICS_FORMATS)[number];
+
+/**
+ * Convenience renderer matching Hiro's `render_lyrics`: converts raw TTML into
+ * `plain`/`txt`, `lrc`, `elrc`/`karaoke`, `srt`, or passthrough `ttml`.
+ */
+export function renderLyrics(rawTtml: string, format: LyricsFormat = "plain", opts: LRCOptions = {}): string {
+  const req = format.trim().toLowerCase() as LyricsFormat;
+  if (!(LYRICS_FORMATS as readonly string[]).includes(req)) {
+    throw new Error(`lyrics: unsupported format "${format}"`);
+  }
+  if (req === "ttml") return rawTtml;
+  const doc = parseTTML(rawTtml);
+  if (req === "plain" || req === "txt") return formatPlainText(doc);
+  if (req === "srt") return formatSRT(doc, opts);
+  if (req === "elrc" || req === "karaoke") return formatLRC(doc, { ...opts, wordTiming: true });
+  return formatLRC(doc, { ...opts, wordTiming: false });
+}
+
+/** Returns the sidecar filename corresponding to `audioPath` and `format` (Hiro `lyrics_sidecar_name`). */
+export function lyricsSidecarName(audioPath: string, format: LyricsFormat = "lrc"): string {
+  const req = format.trim().toLowerCase() as LyricsFormat;
+  const extMap: Record<LyricsFormat, string> = {
+    plain: ".txt",
+    txt: ".txt",
+    lrc: ".lrc",
+    elrc: ".lrc",
+    karaoke: ".lrc",
+    srt: ".srt",
+    ttml: ".ttml",
+  };
+  const ext = extMap[req];
+  if (!ext) throw new Error(`lyrics: unsupported format "${format}"`);
+  const clean = audioPath.trim();
+  if (!clean) return `lyrics${ext}`;
+  const lastSlash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const dot = clean.lastIndexOf(".");
+  const stem = dot > lastSlash ? clean.slice(0, dot) : clean;
+  return `${stem || "lyrics"}${ext}`;
+}

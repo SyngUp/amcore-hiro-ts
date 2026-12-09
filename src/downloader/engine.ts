@@ -3,15 +3,32 @@
 // concurrent Range segment fetching, FairPlay cbcs decryption with plausibility validation & 1x key refresh,
 // progressive M4A muxing (faststart + ALAC terminator repair + iTunes ilst tags), and sidecar lyrics export.
 
-import type { AmpApiClient, CatalogCollection, CatalogSong } from "../ampapi/client.js";
-import { parseAppleMusicUrl } from "../ampapi/url.js";
-import { PREFETCH_KEY, type Segment } from "../hls/audio.js";
-import { formatLRC, formatPlainText, formatSRT, parseTTML, type LRCOptions } from "../lyrics/index.js";
+import { ArtworkCache, type AmpApiClient, type CatalogCollection, type CatalogSong } from "../ampapi/client.js";
+import { parseAppleMusicUrl, parseBatchManifest, storefrontCountryCode } from "../ampapi/url.js";
+import { PREFETCH_KEY, parseMediaPlaylist, type Segment } from "../hls/audio.js";
+import {
+  parseDualTrackMaster,
+  selectAudioRenditionForVideo,
+  selectVideoVariant,
+  type SelectVideoOptions,
+} from "../hls/video.js";
+import {
+  formatLRC,
+  formatPlainText,
+  formatSRT,
+  parseTTML,
+  type LRCOptions,
+} from "../lyrics/index.js";
 import type { Manager } from "../manager.js";
 import {
   decryptFragmentDetailed,
+  muxDualTrackFmp4,
   muxProgressiveM4A,
+  muxProgressiveMP4,
+  parseTencEntries,
   plausibilityChecker,
+  transformInitSegment,
+  type AlacRepairReport,
   type FragmentKeyset,
   type KeyIV,
   type MP4TrackTags,
@@ -19,10 +36,21 @@ import {
 } from "../mp4/index.js";
 import { fetchDirectWithFallback, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import { PlaybackResolver, type ResolvedStream } from "../playback/resolver.js";
+import {
+  classifyStation,
+  isGeoblockedRadioUrl,
+  isMasterPlaylistText,
+  parseHexIv,
+  radioStationToTags,
+  validateRadioDuration,
+  type RadioStationInfo,
+} from "../radio.js";
+import { concat, fromUtf8 } from "../util/bytes.js";
 import { CoreError } from "../util/errors.js";
-import { DEFAULT_TRACK_TEMPLATE, renderPathTemplate } from "./naming.js";
+import { DEFAULT_TRACK_TEMPLATE, renderM3u8Playlist, renderPathTemplate } from "./naming.js";
 
-export type LyricsSidecarFormat = "lrc" | "elrc" | "ttml" | "srt" | "txt";
+export type LyricsSidecarFormat = "lrc" | "elrc" | "karaoke" | "ttml" | "srt" | "txt" | "plain";
+export type MuxerMode = "progressive" | "fmp4";
 
 export interface DownloaderConfig {
   manager: Manager;
@@ -46,23 +74,31 @@ export interface DownloadProgress {
 }
 
 export interface DownloadTrackOptions {
-  /** Requested quality ("hires", "lossless", "high", "efficient", "atmos-headphones", "atmos-speakers"). */
+  /** Requested quality tier or exact HLS `audio-*` GROUP-ID ("hires", "lossless", "alac", "atmos", "audio-alac-stereo-96000-24", etc.). */
   quality?: string;
+  /** Optional ordered fallback chain of quality tiers / `audio-*` group IDs (Hiro a46e638). */
+  qualityPriority?: string[];
   selector?: string;
   storefront?: string;
   /** Optional pre-fetched catalog metadata to enrich tags without extra API calls. */
   songMeta?: CatalogSong;
-  /** Fetch cover artwork (prefers 5000x5000bb.jpg, falls back to standard). Default true. */
+  /** Fetch cover artwork (prefers max/5000px, falls back to standard). Default true. */
   embedCover?: boolean;
+  /** Artwork size or variant ("max" | "original" | ""). */
+  artworkVariant?: "" | "max" | "original";
   /** Fetch and embed lyrics into ©lyr. Default true. */
   embedLyrics?: boolean;
   /** Optional sidecar lyric formats to emit alongside the M4A. */
   sidecarLyrics?: LyricsSidecarFormat[];
   lyricsOptions?: LRCOptions & { language?: string; script?: string };
+  /** Output container mode: "progressive" (faststart M4A/MP4, default) or "fmp4" (Hiro 70ff0de). */
+  muxer?: MuxerMode;
   /** Place moov before mdat (faststart). Default true. */
   faststart?: boolean;
   /** Repair ALAC packet terminators in-place. Default true. */
   repairAlac?: boolean;
+  /** Conceal upstream-damaged ALAC escape frames via bilateral VAR(16)/AR(24). Default true. */
+  concealAlacEscape?: boolean;
   /** Segment download concurrency. Default from DownloaderConfig (4). */
   segmentConcurrency?: number;
   /** Optional OutputSink to stream the finalized M4A into (OPFS, FileSystemWritable, etc.). */
@@ -90,6 +126,10 @@ export interface DownloadedTrack {
   bitDepth: number;
   durationSec: number;
   repairedAlacPackets: number;
+  /** Detailed ALAC scan/repair/concealment report (populated for ALAC progressive downloads). */
+  alacRepairReport?: AlacRepairReport;
+  /** Honest fidelity flag: false if upstream ALAC escape-frame corruption was detected. */
+  bitPerfect?: boolean;
   suggestedPath: string;
   tags: MP4TrackTags;
   /** Populated when no custom sink was provided (or always returned for immediate Blob creation). */
@@ -98,11 +138,55 @@ export interface DownloadedTrack {
   sidecars: DownloadedSidecar[];
 }
 
+export interface DownloadMusicVideoOptions
+  extends Omit<DownloadTrackOptions, "repairAlac" | "concealAlacEscape" | "embedLyrics" | "sidecarLyrics"> {
+  /** Video quality tier ("best" | "4k" | "2160p" | "1080p" | "720p" | "480p" | "sd"). Default "best". */
+  videoQuality?: string;
+  videoOptions?: SelectVideoOptions;
+  /** Preferred independent `#EXT-X-MEDIA` audio group ID (optional). */
+  audioGroup?: string;
+}
+
+export interface DownloadRadioOptions
+  extends Omit<DownloadTrackOptions, "songMeta"> {
+  /** Recording cap in seconds for live/continuous streams (optional for VOD episodes; default 30s for live). */
+  durationSec?: number;
+  /** Max tracks to fetch for tracks-based radio stations (1–100, default 10). */
+  trackLimit?: number;
+  /** Prefer dual-track video when the station is a video broadcast/episode. Default true for video stations. */
+  preferVideo?: boolean;
+  /** Video quality tier for video radio stations. Default "best". */
+  videoQuality?: string;
+  /** Rebase CMAF `tfdt` timestamps to start at 0. Default true. */
+  rebaseTimestamps?: boolean;
+}
+
+export interface DownloadRadioResult {
+  station: RadioStationInfo;
+  stationType: "tracks" | "live" | "episode" | "stream";
+  isVideo: boolean;
+  /** True when Apple CDN returned a `/nogeo/` unavailable slate. */
+  geoblockedWarning?: boolean;
+  /** Populated when stationType === "tracks". */
+  collectionResult?: DownloadCollectionResult;
+  /** Populated when stationType is "live" | "episode" | "stream". */
+  recording?: DownloadedTrack;
+}
+
 export interface DownloadCollectionOptions extends Omit<DownloadTrackOptions, "songMeta" | "sink"> {
   /** 1-based track numbers to include (if omitted, downloads all tracks in collection). */
   tracks?: number[];
   /** Number of tracks to download concurrently. Default from DownloaderConfig (2). */
   trackConcurrency?: number;
+  /** Pre-warm catalog metadata in parallel with in-flight deduplication (Hiro a46e638). Default true. */
+  prefetchMetadata?: boolean;
+  /** Generate an extended `.m3u8` playlist string referencing downloaded tracks (Hiro `--save-playlist`). */
+  exportM3u8?: boolean;
+  /** Video quality tier when a music-video URL is passed to downloadUrl/downloadBatch. */
+  videoQuality?: string;
+  /** Radio options when a station URL is passed to downloadUrl/downloadBatch. */
+  radioDurationSec?: number;
+  radioTrackLimit?: number;
   /** Optional sink factory per track, receiving suggested relative path. */
   createSink?: (suggestedPath: string, song: CatalogSong) => Promise<OutputSink> | OutputSink;
   /** Optional sidecar writer callback. */
@@ -115,13 +199,18 @@ export interface DownloadCollectionResult {
   collection?: CatalogCollection;
   succeeded: DownloadedTrack[];
   failed: Array<{ trackId: string; title: string; error: unknown }>;
+  /** Populated when `exportM3u8: true`. */
+  m3u8Playlist?: string;
 }
 
-function formatArtworkUrl(template: string, size = 5000): string {
-  return template
-    .replace(/\{w\}/gi, String(size))
-    .replace(/\{h\}/gi, String(size))
-    .replace(/\{f\}/gi, "jpg");
+function parseIntegerId(raw?: string | number): number | bigint | undefined {
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const big = BigInt(raw.trim());
+    if (big <= 0n) return undefined;
+    return big <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(big) : big;
+  }
+  return undefined;
 }
 
 function buildTrackTags(
@@ -134,9 +223,6 @@ function buildTrackTags(
   const m = stream.metadata;
   const advisoryRaw = (songMeta?.contentRating ?? "").toLowerCase();
   const advisory = advisoryRaw === "explicit" ? 1 : advisoryRaw === "clean" ? 2 : 0;
-  const parsedId = Number(stream.id);
-  const parsedAlbumId = songMeta?.albumId ? Number(songMeta.albumId) : NaN;
-  const parsedArtistId = songMeta?.artistId ? Number(songMeta.artistId) : NaN;
 
   const custom: Record<string, string> = { ...(customTags ?? {}) };
   const isrc = songMeta?.isrc || m?.isrc;
@@ -153,15 +239,16 @@ function buildTrackTags(
     genre: songMeta?.genreNames?.[0] || m?.genre,
     copyright: songMeta?.copyright || m?.copyright,
     publisher: songMeta?.recordLabel,
+    barcode: songMeta?.upc,
     date: songMeta?.releaseDate || m?.releaseDate || m?.date,
     trackNumber: songMeta?.trackNumber ?? m?.trackNumber,
     trackTotal: songMeta?.trackCount ?? m?.trackCount,
     discNumber: songMeta?.discNumber ?? m?.discNumber,
     discTotal: songMeta?.discCount ?? m?.discCount,
     advisory: (advisory || m?.explicit || 0) as 0 | 1 | 2,
-    catalogId: (Number.isInteger(parsedId) && parsedId > 0 ? parsedId : m?.catalogId) || undefined,
-    itunesAlbumId: (Number.isInteger(parsedAlbumId) && parsedAlbumId > 0 ? parsedAlbumId : m?.albumId) || undefined,
-    itunesArtistId: (Number.isInteger(parsedArtistId) && parsedArtistId > 0 ? parsedArtistId : m?.artistId) || undefined,
+    catalogId: parseIntegerId(stream.id) ?? parseIntegerId(m?.catalogId),
+    itunesAlbumId: parseIntegerId(songMeta?.albumId) ?? parseIntegerId(m?.albumId),
+    itunesArtistId: parseIntegerId(songMeta?.artistId) ?? parseIntegerId(m?.artistId),
     cover,
     lyrics: embeddedLyrics || undefined,
     custom: Object.keys(custom).length > 0 ? custom : undefined,
@@ -188,12 +275,14 @@ async function runPool<T, R>(
 }
 
 export class Downloader {
+  readonly artworkCache = new ArtworkCache(128);
   private readonly manager: Manager;
   private readonly ampApi?: AmpApiClient;
   private readonly resolver: PlaybackResolver;
   private readonly directHttp?: HttpClient;
   private readonly defaultSegmentConcurrency: number;
   private readonly defaultTrackConcurrency: number;
+  private readonly metadataPrefetchFlights = new Map<string, Promise<CatalogSong | undefined>>();
 
   constructor(cfg: DownloaderConfig) {
     this.manager = cfg.manager;
@@ -210,6 +299,51 @@ export class Downloader {
     this.defaultTrackConcurrency = Math.max(1, cfg.trackConcurrency ?? 2);
   }
 
+  /** Pre-warms catalog metadata with in-flight deduplication (Hiro a46e638). */
+  prefetchSongMetadata(storefront: string, songId: string, signal?: AbortSignal): Promise<CatalogSong | undefined> {
+    if (!this.ampApi) return Promise.resolve(undefined);
+    const key = `${storefrontCountryCode(storefront)}:${songId}`;
+    const existing = this.metadataPrefetchFlights.get(key);
+    if (existing) return existing;
+    const p = this.ampApi
+      .getSong(storefrontCountryCode(storefront), songId, { signal })
+      .catch(() => undefined);
+    this.metadataPrefetchFlights.set(key, p);
+    return p;
+  }
+
+  private async fetchRangeBytes(
+    url: string,
+    byteRange: { offset: number; length: number } | null,
+    userAgent: string,
+    fallbackHttp: HttpClient,
+    label: string,
+    signal?: AbortSignal,
+    onTrace?: (entry: RouteTraceEntry) => void,
+  ): Promise<Uint8Array> {
+    const headers: Record<string, string> = {};
+    if (byteRange) {
+      headers["Range"] = `bytes=${byteRange.offset}-${byteRange.offset + byteRange.length - 1}`;
+    }
+    const resp = await fetchDirectWithFallback({
+      label,
+      url,
+      directHttp: Object.keys(headers).length === 0 ? this.directHttp : undefined,
+      fallbackHttp: this.directHttp
+        ? {
+            do: (r) =>
+              this.directHttp!.do({ ...r, headers: { ...r.headers, ...headers } }).catch(() =>
+                fallbackHttp.do({ ...r, headers: { "User-Agent": userAgent, ...headers } }),
+              ),
+          }
+        : fallbackHttp,
+      fallbackHeaders: { "User-Agent": userAgent, ...headers },
+      signal,
+      onTrace,
+    });
+    return resp.body;
+  }
+
   /**
    * Downloads, decrypts, repairs, tags, and muxes a single catalog or upload track into a progressive M4A.
    */
@@ -218,7 +352,7 @@ export class Downloader {
     const embedCover = opts.embedCover ?? true;
     const embedLyrics = opts.embedLyrics ?? true;
     const client = this.manager.client(opts.selector);
-    const storefront = opts.storefront || client.storefront.split(",")[0] || "us";
+    const storefront = storefrontCountryCode(opts.storefront || client.storefront, "us");
 
     opts.onProgress?.({
       stage: "resolve",
@@ -234,6 +368,7 @@ export class Downloader {
       id: trackId,
       kind: isUpload ? "upload" : "catalog",
       quality,
+      qualityPriority: opts.qualityPriority,
       selector: opts.selector,
       storefront,
       signal: opts.signal,
@@ -353,7 +488,12 @@ export class Downloader {
         throw new CoreError("crypto", "downloader.fetchKeys", `no FairPlay keys resolved for track ${trackId}`);
       }
       return {
-        keyset: { byDescIndex, fallback: lastKey, defaultDescIndex: 1 },
+        keyset: {
+          byDescIndex,
+          fallback: lastKey,
+          defaultDescIndex: 1,
+          tencByDescIndex: stream.tencByDescIndex,
+        },
         byUri,
       };
     };
@@ -362,23 +502,16 @@ export class Downloader {
       if (!embedCover) return undefined;
       const artTemplate = opts.songMeta?.artworkUrl || stream.metadata?.artworkUrl;
       if (!artTemplate) return undefined;
-      const urls = [formatArtworkUrl(artTemplate, 5000), formatArtworkUrl(artTemplate, 1200)];
-      for (const url of urls) {
-        try {
-          const resp = await fetchDirectWithFallback({
-            label: "cover.jpg",
-            url,
-            directHttp: this.directHttp,
-            fallbackHttp: client.http,
-            signal: opts.signal,
-            onTrace: opts.onTrace,
-          });
-          if (resp.body.byteLength > 0) return resp.body;
-        } catch {
-          // Try lower-resolution fallback
-        }
-      }
-      return undefined;
+      const cached = await this.artworkCache.fetch(artTemplate, {
+        http: client.http,
+        directHttp: this.directHttp,
+        size: opts.artworkVariant === "max" ? "max" : 5000,
+        variant: opts.artworkVariant,
+        fallbackSize: 1200,
+        signal: opts.signal,
+        onTrace: opts.onTrace,
+      });
+      return cached?.data;
     };
 
     const fetchLyrics = async (): Promise<string | undefined> => {
@@ -507,16 +640,16 @@ export class Downloader {
               extension: "lrc",
               content: formatLRC(parsed, { ...opts.lyricsOptions, wordTiming: false }),
             });
-          } else if (fmt === "elrc") {
+          } else if (fmt === "elrc" || fmt === "karaoke") {
             sidecars.push({
-              format: "elrc",
+              format: fmt,
               extension: "lrc",
               content: formatLRC(parsed, { ...opts.lyricsOptions, wordTiming: true }),
             });
           } else if (fmt === "srt") {
             sidecars.push({ format: "srt", extension: "srt", content: formatSRT(parsed, opts.lyricsOptions) });
-          } else if (fmt === "txt") {
-            sidecars.push({ format: "txt", extension: "txt", content: formatPlainText(parsed) });
+          } else if (fmt === "txt" || fmt === "plain") {
+            sidecars.push({ format: fmt, extension: "txt", content: formatPlainText(parsed) });
           }
         } catch {
           // Skip incompatible sidecar format (e.g. unsynced lyrics requested as SRT)
@@ -535,16 +668,30 @@ export class Downloader {
       bytesDownloaded,
     });
 
-    const muxed = muxProgressiveM4A(stream.cleanInit, decryptedFragments, tags, {
-      faststart: opts.faststart ?? true,
-      repairAlac: opts.repairAlac ?? true,
-    });
+    const muxerMode: MuxerMode = opts.muxer ?? "progressive";
+    let finalData: Uint8Array;
+    let repairedAlacPackets = 0;
+    let alacRepairReport: AlacRepairReport | undefined;
+
+    if (muxerMode === "fmp4") {
+      finalData = concat(stream.cleanInit, ...decryptedFragments);
+    } else {
+      const muxed = muxProgressiveM4A(stream.cleanInit, decryptedFragments, tags, {
+        faststart: opts.faststart ?? true,
+        repairAlac: opts.repairAlac ?? true,
+        concealAlacEscape: opts.concealAlacEscape ?? true,
+      });
+      finalData = muxed.data;
+      repairedAlacPackets = muxed.repairedAlacPackets;
+      alacRepairReport = muxed.alacRepairReport;
+    }
 
     const suggestedPath = renderPathTemplate(opts.filenameTemplate ?? DEFAULT_TRACK_TEMPLATE, {
       title: tags.title,
       artist: tags.artist,
       albumArtist: tags.albumArtist,
       album: tags.album,
+      genre: tags.genre,
       track: tags.trackNumber,
       disc: tags.discNumber,
       year: tags.date,
@@ -564,9 +711,9 @@ export class Downloader {
         segmentsDone: totalSegments,
         segmentsTotal: totalSegments,
         bytesDownloaded,
-        totalBytes: muxed.data.byteLength,
+        totalBytes: finalData.byteLength,
       });
-      await opts.sink.write(muxed.data);
+      await opts.sink.write(finalData);
       await opts.sink.close();
     }
 
@@ -577,7 +724,7 @@ export class Downloader {
       segmentsDone: totalSegments,
       segmentsTotal: totalSegments,
       bytesDownloaded,
-      totalBytes: muxed.data.byteLength,
+      totalBytes: finalData.byteLength,
     });
 
     return {
@@ -587,39 +734,577 @@ export class Downloader {
       sampleRate: stream.sampleRate,
       bitDepth: stream.bitDepth,
       durationSec: stream.durationSec,
-      repairedAlacPackets: muxed.repairedAlacPackets,
+      repairedAlacPackets,
+      alacRepairReport,
+      bitPerfect: alacRepairReport ? alacRepairReport.bitPerfect : true,
       suggestedPath,
       tags,
-      data: muxed.data,
+      data: finalData,
       cover,
       sidecars,
     };
   }
 
   /**
-   * Resolves an Apple Music URL (song / album / playlist) and downloads all selected tracks with error isolation.
+   * Downloads and muxes a dual-track FairPlay Music Video (video + audio) purely in TypeScript
+   * using CBCS pattern/subsample decryption and either progressive MP4 or fMP4 muxing (Hiro a2081c7 / 3cd6bca).
+   */
+  async downloadMusicVideo(
+    videoId: string,
+    opts: DownloadMusicVideoOptions = {},
+  ): Promise<DownloadedTrack> {
+    const client = this.manager.client(opts.selector);
+    const dispatch = await client.dispatch(videoId, { signal: opts.signal, onTrace: opts.onTrace });
+    const masterResp = await fetchDirectWithFallback({
+      label: "mv-master.m3u8",
+      url: dispatch.masterUrl,
+      directHttp: this.directHttp,
+      fallbackHttp: client.http,
+      fallbackHeaders: { "User-Agent": client.userAgent },
+      signal: opts.signal,
+      onTrace: opts.onTrace,
+    });
+    const master = parseDualTrackMaster(fromUtf8(masterResp.body), dispatch.masterUrl);
+    const videoVariant = selectVideoVariant(master, opts.videoQuality ?? "best", opts.videoOptions);
+    const audioRendition = selectAudioRenditionForVideo(master, videoVariant, opts.audioGroup);
+
+    const [vMediaResp, aMediaResp] = await Promise.all([
+      fetchDirectWithFallback({
+        label: "mv-video.m3u8",
+        url: videoVariant.uri,
+        directHttp: this.directHttp,
+        fallbackHttp: client.http,
+        fallbackHeaders: { "User-Agent": client.userAgent },
+        signal: opts.signal,
+        onTrace: opts.onTrace,
+      }),
+      audioRendition?.uri
+        ? fetchDirectWithFallback({
+            label: "mv-audio.m3u8",
+            url: audioRendition.uri,
+            directHttp: this.directHttp,
+            fallbackHttp: client.http,
+            fallbackHeaders: { "User-Agent": client.userAgent },
+            signal: opts.signal,
+            onTrace: opts.onTrace,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const vMedia = parseMediaPlaylist(fromUtf8(vMediaResp.body), videoVariant.uri);
+    const aMedia = aMediaResp && audioRendition ? parseMediaPlaylist(fromUtf8(aMediaResp.body), audioRendition.uri) : null;
+
+    // Shared FairPlay key cache across video & audio tracks (Hiro 4e50ded).
+    const keyByUri = new Map<string, KeyIV>();
+    const allKeyUris = [...new Set([...vMedia.keys, ...(aMedia?.keys ?? [])])];
+    for (const uri of allKeyUris) {
+      if (!uri || keyByUri.has(uri)) continue;
+      const reqAdam = uri === PREFETCH_KEY ? "0" : videoId;
+      let fetched;
+      try {
+        fetched = await this.manager.key(reqAdam, uri, {
+          selector: opts.selector,
+          certUrl: dispatch.fpsCertUrl,
+          signal: opts.signal,
+          onTrace: opts.onTrace,
+        });
+      } catch (err) {
+        if (reqAdam === "0") {
+          fetched = await this.manager.key(videoId, uri, {
+            selector: opts.selector,
+            certUrl: dispatch.fpsCertUrl,
+            signal: opts.signal,
+            onTrace: opts.onTrace,
+          });
+        } else {
+          throw err;
+        }
+      }
+      keyByUri.set(uri, { key: fetched.key, iv: fetched.iv });
+    }
+
+    const buildTrackKeyset = (uris: string[], tencMap: ReturnType<typeof parseTencEntries>): FragmentKeyset => {
+      const byDescIndex = new Map<number, KeyIV>();
+      let fallback: KeyIV | null = null;
+      uris.forEach((uri, idx) => {
+        const kv = keyByUri.get(uri);
+        if (kv) {
+          byDescIndex.set(idx + 1, kv);
+          fallback = kv;
+        }
+      });
+      return {
+        byDescIndex,
+        fallback: fallback ?? { key: new Uint8Array(16), iv: new Uint8Array(16) },
+        defaultDescIndex: 1,
+        tencByDescIndex: tencMap.size > 0 ? tencMap : undefined,
+      };
+    };
+
+    const segConc = Math.max(1, opts.segmentConcurrency ?? this.defaultSegmentConcurrency);
+    const decryptTrack = async (
+      media: ReturnType<typeof parseMediaPlaylist>,
+      label: string,
+    ): Promise<{ cleanInit: Uint8Array; fragments: Uint8Array[] }> => {
+      const rawInit = await this.fetchRangeBytes(
+        media.mediaURI,
+        media.mapRange,
+        client.userAgent,
+        client.http,
+        `${label}-init.mp4`,
+        opts.signal,
+        opts.onTrace,
+      );
+      const tencMap = parseTencEntries(rawInit);
+      const cleanInit = transformInitSegment(rawInit, media.duration);
+      const keyset = buildTrackKeyset(media.keys, tencMap);
+      const encSegs = await runPool(media.segments, segConc, (seg) =>
+        this.fetchRangeBytes(seg.uri, seg.byteRange, client.userAgent, client.http, `${label}-seg`, opts.signal, opts.onTrace),
+      );
+      const decFrags: Uint8Array[] = [];
+      for (let i = 0; i < encSegs.length; i++) {
+        const segKeyUri = media.segments[i]?.keyURI;
+        const segKv = segKeyUri ? keyByUri.get(segKeyUri) : undefined;
+        const segKeys = segKv ? { ...keyset, fallback: segKv } : keyset;
+        const dec = decryptFragmentDetailed(encSegs[i]!, segKeys, {
+          extractSamples: false,
+          emitFragmentBytes: true,
+        });
+        if (dec.fragmentBytes) decFrags.push(dec.fragmentBytes);
+      }
+      return { cleanInit, fragments: decFrags };
+    };
+
+    const [videoTrack, audioTrack, cover] = await Promise.all([
+      decryptTrack(vMedia, "mv-video"),
+      aMedia ? decryptTrack(aMedia, "mv-audio") : Promise.resolve(null),
+      (opts.embedCover ?? true) && (opts.songMeta?.artworkUrl || dispatch.metadata.artworkUrl)
+        ? this.artworkCache
+            .fetch((opts.songMeta?.artworkUrl || dispatch.metadata.artworkUrl)!, {
+              http: client.http,
+              directHttp: this.directHttp,
+              size: opts.artworkVariant === "max" ? "max" : 5000,
+              variant: opts.artworkVariant,
+              signal: opts.signal,
+              onTrace: opts.onTrace,
+            })
+            .then((r) => r?.data)
+        : Promise.resolve(undefined),
+    ]);
+
+    const m = dispatch.metadata;
+    const tags: MP4TrackTags = {
+      title: opts.songMeta?.name || m.title || videoId,
+      artist: opts.songMeta?.artistName || m.artist,
+      album: opts.songMeta?.albumName || m.album,
+      albumArtist: opts.songMeta?.albumArtist || m.albumArtist || opts.songMeta?.artistName || m.artist,
+      genre: opts.songMeta?.genreNames?.[0] || m.genre,
+      copyright: opts.songMeta?.copyright || m.copyright,
+      date: opts.songMeta?.releaseDate || m.releaseDate || m.date,
+      advisory: (m.explicit || 0) as 0 | 1 | 2,
+      mediaKind: 6, // iTunes Music Video
+      hdVideo: videoVariant.height >= 2160 ? 3 : videoVariant.height >= 1080 ? 2 : videoVariant.height >= 720 ? 1 : 0,
+      catalogId: parseIntegerId(videoId) ?? parseIntegerId(m.catalogId),
+      itunesAlbumId: parseIntegerId(opts.songMeta?.albumId) ?? parseIntegerId(m.albumId),
+      itunesArtistId: parseIntegerId(opts.songMeta?.artistId) ?? parseIntegerId(m.artistId),
+      cover,
+      custom: opts.customTags,
+    };
+
+    const muxerMode: MuxerMode = opts.muxer ?? "progressive";
+    let finalData: Uint8Array;
+    if (audioTrack) {
+      if (muxerMode === "fmp4") {
+        finalData = muxDualTrackFmp4(
+          videoTrack.cleanInit,
+          audioTrack.cleanInit,
+          videoTrack.fragments,
+          audioTrack.fragments,
+          { tags },
+        ).data;
+      } else {
+        finalData = muxProgressiveMP4(
+          [
+            { cleanInit: videoTrack.cleanInit, decryptedFragments: videoTrack.fragments, trackId: 1 },
+            { cleanInit: audioTrack.cleanInit, decryptedFragments: audioTrack.fragments, trackId: 2 },
+          ],
+          tags,
+          { faststart: opts.faststart ?? true },
+        ).data;
+      }
+    } else if (muxerMode === "fmp4") {
+      finalData = concat(videoTrack.cleanInit, ...videoTrack.fragments);
+    } else {
+      finalData = muxProgressiveMP4(
+        [{ cleanInit: videoTrack.cleanInit, decryptedFragments: videoTrack.fragments, trackId: 1 }],
+        tags,
+        { faststart: opts.faststart ?? true },
+      ).data;
+    }
+
+    const suggestedPath = renderPathTemplate(opts.filenameTemplate ?? DEFAULT_TRACK_TEMPLATE, {
+      title: tags.title,
+      artist: tags.artist,
+      albumArtist: tags.albumArtist,
+      album: tags.album,
+      genre: tags.genre,
+      year: tags.date,
+      codec: videoVariant.codecs,
+      quality: `${videoVariant.height}p`,
+      id: videoId,
+      ext: "mp4",
+    });
+
+    if (opts.sink) {
+      await opts.sink.write(finalData);
+      await opts.sink.close();
+    }
+
+    return {
+      id: videoId,
+      quality: `${videoVariant.height}p`,
+      codec: videoVariant.codecs || "avc1",
+      sampleRate: 48000,
+      bitDepth: 16,
+      durationSec: Math.max(vMedia.duration, aMedia?.duration ?? 0),
+      repairedAlacPackets: 0,
+      suggestedPath,
+      tags,
+      data: finalData,
+      cover,
+      sidecars: [],
+    };
+  }
+
+  /**
+   * Downloads or records ANY Apple Music radio station kind (Hiro a9c972a / 4e50ded / 70ff0de):
+   * - `"tracks"` stations -> resolves `/v1/me/stations/next-tracks` and downloads tracks
+   * - `"live"` / `"episode"` / `"stream"` (audio or dual-track video) -> records CMAF with multi-key
+   *   rotation, shared dual-track CKC cache, `/nogeo/` slate detection, and progressive/fMP4 muxing.
+   */
+  async downloadRadio(stationInput: string, opts: DownloadRadioOptions = {}): Promise<DownloadRadioResult> {
+    const client = this.manager.client(opts.selector);
+    const station = await this.manager.radioStation(stationInput, {
+      selector: opts.selector,
+      storefront: opts.storefront,
+      signal: opts.signal,
+    });
+    const { stationType, isVideo } = classifyStation(station);
+
+    if (stationType === "tracks") {
+      const tracks = await this.manager.radioStationNextTracks(station.stationId, {
+        selector: opts.selector,
+        limit: opts.trackLimit ?? 10,
+        signal: opts.signal,
+      });
+      const collectionResult = await this.downloadTracks(tracks, {
+        ...opts,
+        storefront: station.storefront,
+      });
+      return { station, stationType, isVideo: false, collectionResult };
+    }
+
+    const asset = await this.manager.radioPlayAsset(station.playParams, {
+      selector: opts.selector,
+      signal: opts.signal,
+    });
+    const geoblockedWarning = isGeoblockedRadioUrl(asset.hlsUrl);
+    const hlsResp = await fetchDirectWithFallback({
+      label: "radio-hls.m3u8",
+      url: asset.hlsUrl,
+      directHttp: this.directHttp,
+      fallbackHttp: client.http,
+      fallbackHeaders: { "User-Agent": client.userAgent },
+      signal: opts.signal,
+      onTrace: opts.onTrace,
+    });
+    const hlsText = fromUtf8(hlsResp.body);
+
+    let mediaUrl = asset.hlsUrl;
+    let audioUrl = "";
+    let dualTrack = false;
+    if (isMasterPlaylistText(hlsText)) {
+      const master = parseDualTrackMaster(hlsText, asset.hlsUrl);
+      const wantVideo = (opts.preferVideo ?? isVideo) && master.variants.some((v) => v.isVideo);
+      if (wantVideo) {
+        const vVar = selectVideoVariant(master, opts.videoQuality ?? "best");
+        mediaUrl = vVar.uri;
+        const aRen = selectAudioRenditionForVideo(master, vVar);
+        if (aRen?.uri) {
+          audioUrl = aRen.uri;
+          dualTrack = true;
+        }
+      } else {
+        const audioVars = master.variants.filter((v) => !v.isVideo);
+        const pool = audioVars.length > 0 ? audioVars : master.variants;
+        mediaUrl = [...pool].sort((a, b) => b.bandwidth - a.bandwidth)[0]!.uri;
+      }
+    }
+
+    const hasDrm = asset.hasDrm !== false;
+    const certDer = hasDrm ? await client.radioCertificate(asset.certUrl, opts.signal) : null;
+    const sharedKeys = new Map<string, KeyIV>();
+    const resolveRadioKey = async (keyUri: string): Promise<KeyIV> => {
+      const cached = sharedKeys.get(keyUri);
+      if (cached) return cached;
+      const fetched = await this.manager.radioKey(keyUri, certDer!, {
+        selector: opts.selector,
+        keyServerUrl: asset.keyServerUrl,
+        stationId: station.stationId,
+        queryParameters: asset.keyServerQueryParameters,
+        signal: opts.signal,
+      });
+      const kv = { key: fetched.key, iv: fetched.iv };
+      sharedKeys.set(keyUri, kv);
+      return kv;
+    };
+
+    const durationCap = opts.durationSec !== undefined ? validateRadioDuration(opts.durationSec) : undefined;
+    const rebase = opts.rebaseTimestamps ?? true;
+
+    const recordTrack = async (
+      playlistUrl: string,
+      label: string,
+    ): Promise<{ cleanInit: Uint8Array; fragments: Uint8Array[]; durationSec: number }> => {
+      const plResp = await fetchDirectWithFallback({
+        label: `${label}.m3u8`,
+        url: playlistUrl,
+        directHttp: this.directHttp,
+        fallbackHttp: client.http,
+        fallbackHeaders: { "User-Agent": client.userAgent },
+        signal: opts.signal,
+        onTrace: opts.onTrace,
+      });
+      const pl = parseMediaPlaylist(fromUtf8(plResp.body), playlistUrl);
+      const cap = durationCap ?? (pl.endList ? undefined : 30);
+      const selectedSegs: Segment[] = [];
+      let accum = 0;
+      for (const seg of pl.segments) {
+        selectedSegs.push(seg);
+        accum += seg.duration || 0;
+        if (cap !== undefined && accum >= cap) break;
+      }
+
+      const rawInit = await this.fetchRangeBytes(
+        pl.mediaURI,
+        pl.mapRange,
+        client.userAgent,
+        client.http,
+        `${label}-init.mp4`,
+        opts.signal,
+        opts.onTrace,
+      );
+      const tencMap = parseTencEntries(rawInit);
+      const cleanInit = transformInitSegment(rawInit, accum);
+
+      const segConc = Math.max(1, opts.segmentConcurrency ?? this.defaultSegmentConcurrency);
+      const encSegs = await runPool(selectedSegs, segConc, (seg) =>
+        this.fetchRangeBytes(seg.uri, seg.byteRange, client.userAgent, client.http, `${label}-seg`, opts.signal, opts.onTrace),
+      );
+
+      const fragments: Uint8Array[] = [];
+      let runningTfdt = 0n;
+      for (let i = 0; i < encSegs.length; i++) {
+        const seg = selectedSegs[i]!;
+        const rawSeg = encSegs[i]!;
+        if (!hasDrm || !seg.keyURI) {
+          fragments.push(rawSeg);
+          continue;
+        }
+        const kv = await resolveRadioKey(seg.keyURI);
+        const ivOverride = parseHexIv(seg.keyIV);
+        const effectiveKv: KeyIV = ivOverride ? { key: kv.key, iv: ivOverride } : kv;
+        const dec = decryptFragmentDetailed(
+          rawSeg,
+          {
+            byDescIndex: new Map([[1, effectiveKv]]),
+            fallback: effectiveKv,
+            defaultDescIndex: 1,
+            tencByDescIndex: tencMap.size > 0 ? tencMap : undefined,
+          },
+          {
+            extractSamples: false,
+            emitFragmentBytes: true,
+            rebaseTfdt: rebase ? runningTfdt : undefined,
+          },
+        );
+        runningTfdt += dec.totalDuration;
+        if (dec.fragmentBytes) fragments.push(dec.fragmentBytes);
+      }
+      return { cleanInit, fragments, durationSec: accum };
+    };
+
+    const [primary, secondary, cover] = await Promise.all([
+      recordTrack(mediaUrl, dualTrack ? "radio-video" : "radio-audio"),
+      dualTrack && audioUrl ? recordTrack(audioUrl, "radio-audio") : Promise.resolve(null),
+      (opts.embedCover ?? true) && station.artworkUrl
+        ? this.artworkCache
+            .fetch(station.artworkUrl, {
+              http: client.http,
+              directHttp: this.directHttp,
+              size: 1200,
+              signal: opts.signal,
+              onTrace: opts.onTrace,
+            })
+            .then((r) => r?.data)
+        : Promise.resolve(undefined),
+    ]);
+
+    const tags = radioStationToTags(station, cover);
+    const muxerMode: MuxerMode = opts.muxer ?? "progressive";
+    let finalData: Uint8Array;
+    if (secondary) {
+      if (muxerMode === "fmp4") {
+        finalData = muxDualTrackFmp4(
+          primary.cleanInit,
+          secondary.cleanInit,
+          primary.fragments,
+          secondary.fragments,
+          { tags, rebaseTimestamps: rebase },
+        ).data;
+      } else {
+        finalData = muxProgressiveMP4(
+          [
+            { cleanInit: primary.cleanInit, decryptedFragments: primary.fragments, trackId: 1 },
+            { cleanInit: secondary.cleanInit, decryptedFragments: secondary.fragments, trackId: 2 },
+          ],
+          tags,
+          { faststart: opts.faststart ?? true },
+        ).data;
+      }
+    } else if (muxerMode === "fmp4") {
+      finalData = concat(primary.cleanInit, ...primary.fragments);
+    } else {
+      finalData = muxProgressiveM4A(primary.cleanInit, primary.fragments, tags, {
+        faststart: opts.faststart ?? true,
+        repairAlac: false,
+      }).data;
+    }
+
+    const ext = secondary || isVideo ? "mp4" : "m4a";
+    const suggestedPath = renderPathTemplate(opts.filenameTemplate ?? "{title}.{ext}", {
+      title: tags.title,
+      artist: tags.artist,
+      album: tags.album,
+      id: station.stationId,
+      ext,
+    });
+    if (opts.sink) {
+      await opts.sink.write(finalData);
+      await opts.sink.close();
+    }
+
+    return {
+      station,
+      stationType,
+      isVideo: Boolean(secondary) || isVideo,
+      geoblockedWarning: geoblockedWarning || undefined,
+      recording: {
+        id: station.stationId,
+        quality: stationType,
+        codec: secondary || isVideo ? "avc1" : "aac",
+        sampleRate: 44100,
+        bitDepth: 16,
+        durationSec: Math.max(primary.durationSec, secondary?.durationSec ?? 0),
+        repairedAlacPackets: 0,
+        suggestedPath,
+        tags,
+        data: finalData,
+        cover,
+        sidecars: [],
+      },
+    };
+  }
+
+  /**
+   * Resolves ANY Apple Music URL or `isrc:<CODE>` (song, album, playlist, artist, ISRC,
+   * music-video, or station) and downloads all selected items with error isolation.
    */
   async downloadUrl(url: string, opts: DownloadCollectionOptions = {}): Promise<DownloadCollectionResult> {
     const parsed = parseAppleMusicUrl(url, "album");
-    const storefront = opts.storefront || parsed.storefront;
+    const client = this.manager.client(opts.selector);
+    const storefront = storefrontCountryCode(opts.storefront || parsed.storefront || client.storefront, "us");
+
     if (parsed.type === "song") {
-      const songMeta = this.ampApi
-        ? await this.ampApi.getSong(storefront, parsed.id, { signal: opts.signal }).catch(() => undefined)
+      const songMeta = await this.prefetchSongMetadata(storefront, parsed.id, opts.signal);
+      return this.downloadTracks(
+        [
+          songMeta ?? {
+            id: parsed.id,
+            name: parsed.id,
+            artistName: "",
+            albumName: "",
+            genreNames: [],
+            hasLyrics: false,
+            appleDigitalMaster: false,
+            hiResLossless: false,
+            audioTraits: [],
+          },
+        ],
+        { ...opts, storefront },
+      );
+    }
+
+    if (parsed.type === "music-video") {
+      const mvMeta = this.ampApi
+        ? await this.ampApi.getMusicVideo(storefront, parsed.id, { signal: opts.signal }).catch(() => undefined)
         : undefined;
-      return this.downloadTracks([songMeta ?? ({ id: parsed.id, name: parsed.id, artistName: "", albumName: "", genreNames: [], hasLyrics: false, appleDigitalMaster: false, hiResLossless: false, audioTraits: [] })], {
+      try {
+        const res = await this.downloadMusicVideo(parsed.id, {
+          ...opts,
+          storefront,
+          songMeta: mvMeta,
+          videoQuality: opts.videoQuality,
+        });
+        return {
+          succeeded: [res],
+          failed: [],
+          m3u8Playlist: opts.exportM3u8
+            ? renderM3u8Playlist([{ path: res.suggestedPath, durationSec: res.durationSec, artist: res.tags.artist, title: res.tags.title }])
+            : undefined,
+        };
+      } catch (error) {
+        return {
+          succeeded: [],
+          failed: [{ trackId: parsed.id, title: mvMeta?.name || parsed.id, error }],
+        };
+      }
+    }
+
+    if (parsed.type === "station") {
+      const radioRes = await this.downloadRadio(url, {
         ...opts,
         storefront,
+        durationSec: opts.radioDurationSec,
+        trackLimit: opts.radioTrackLimit,
+        videoQuality: opts.videoQuality,
       });
+      if (radioRes.collectionResult) return radioRes.collectionResult;
+      const rec = radioRes.recording;
+      return {
+        succeeded: rec ? [rec] : [],
+        failed: [],
+        m3u8Playlist:
+          opts.exportM3u8 && rec
+            ? renderM3u8Playlist([{ path: rec.suggestedPath, durationSec: rec.durationSec, artist: rec.tags.artist, title: rec.tags.title }])
+            : undefined,
+      };
     }
+
     if (!this.ampApi) {
-      throw new CoreError("setup", "downloader.downloadUrl", "AmpApiClient is required to expand album/playlist URLs");
+      throw new CoreError("setup", "downloader.downloadUrl", "AmpApiClient is required to expand album/playlist/artist/ISRC URLs");
     }
+
     const collection =
       parsed.type === "album"
-        ? await this.ampApi.getAlbum(storefront, parsed.id, { signal: opts.signal })
+        ? await this.ampApi.getAlbumWithFallback(storefront, parsed.id, { signal: opts.signal })
         : parsed.type === "playlist"
           ? await this.ampApi.getPlaylist(storefront, parsed.id, { signal: opts.signal })
-          : null;
+          : parsed.type === "artist"
+            ? await this.ampApi.getArtistCollection(storefront, parsed.id, { signal: opts.signal })
+            : parsed.type === "isrc"
+              ? await this.ampApi.getSongByIsrc(storefront, parsed.id, { signal: opts.signal })
+              : null;
     if (!collection) {
       throw new CoreError("unavailable", "downloader.downloadUrl", `unsupported download URL type "${parsed.type}"`);
     }
@@ -633,7 +1318,44 @@ export class Downloader {
   }
 
   /**
-   * Downloads a list of CatalogSong entries with deduplication, subset filtering, and concurrency control.
+   * Downloads a batch of URLs / `isrc:<CODE>` entries or a newline-separated manifest string
+   * (skipping blanks and `#` comments, Hiro `--batch-file`).
+   */
+  async downloadBatch(
+    inputsOrManifest: string | readonly string[],
+    opts: DownloadCollectionOptions = {},
+  ): Promise<DownloadCollectionResult> {
+    const links = typeof inputsOrManifest === "string" ? parseBatchManifest(inputsOrManifest) : [...inputsOrManifest];
+    const succeeded: DownloadedTrack[] = [];
+    const failed: Array<{ trackId: string; title: string; error: unknown }> = [];
+    for (const link of links) {
+      try {
+        const res = await this.downloadUrl(link, { ...opts, exportM3u8: false });
+        succeeded.push(...res.succeeded);
+        failed.push(...res.failed);
+      } catch (error) {
+        failed.push({ trackId: link, title: link, error });
+      }
+    }
+    return {
+      succeeded,
+      failed,
+      m3u8Playlist: opts.exportM3u8
+        ? renderM3u8Playlist(
+            succeeded.map((t) => ({
+              path: t.suggestedPath,
+              durationSec: t.durationSec,
+              artist: t.tags.artist,
+              title: t.tags.title,
+            })),
+          )
+        : undefined,
+    };
+  }
+
+  /**
+   * Downloads a list of CatalogSong entries with deduplication, subset filtering, metadata prefetch,
+   * concurrency control, and optional `.m3u8` playlist export.
    */
   async downloadTracks(songs: CatalogSong[], opts: DownloadCollectionOptions = {}): Promise<DownloadCollectionResult> {
     const trackFilter = opts.tracks && opts.tracks.length > 0 ? new Set(opts.tracks) : null;
@@ -648,33 +1370,55 @@ export class Downloader {
       queue.push(s);
     }
 
+    // Pre-warm missing metadata with in-flight deduplication (Hiro a46e638).
+    if ((opts.prefetchMetadata ?? true) && this.ampApi && opts.storefront) {
+      for (const s of queue) {
+        if (!s.name || !s.artworkUrl) {
+          void this.prefetchSongMetadata(opts.storefront, s.id, opts.signal);
+        }
+      }
+    }
+
     const succeeded: DownloadedTrack[] = [];
     const failed: Array<{ trackId: string; title: string; error: unknown }> = [];
     const concurrency = Math.max(1, opts.trackConcurrency ?? this.defaultTrackConcurrency);
 
     await runPool(queue, concurrency, async (song, idx) => {
       try {
+        const enriched =
+          (!song.name || !song.artworkUrl) && opts.storefront
+            ? (await this.prefetchSongMetadata(opts.storefront, song.id, opts.signal)) ?? song
+            : song;
         const prePath = renderPathTemplate(opts.filenameTemplate ?? DEFAULT_TRACK_TEMPLATE, {
-          title: song.name,
-          artist: song.artistName,
-          albumArtist: song.albumArtist || song.artistName,
-          album: song.albumName,
-          track: song.trackNumber ?? idx + 1,
-          disc: song.discNumber,
-          year: song.releaseDate,
+          title: enriched.name,
+          artist: enriched.artistName,
+          albumArtist: enriched.albumArtist || enriched.artistName,
+          album: enriched.albumName,
+          genre: enriched.genreNames?.[0],
+          track: enriched.trackNumber ?? idx + 1,
+          disc: enriched.discNumber,
+          year: enriched.releaseDate,
           quality: opts.quality,
-          id: song.id,
-          ext: "m4a",
+          id: enriched.id,
+          ext: enriched.kind === "music-videos" ? "mp4" : "m4a",
         });
-        const sink = opts.createSink ? await opts.createSink(prePath, song) : undefined;
-        const result = await this.downloadTrack(song.id, {
-          ...opts,
-          songMeta: song,
-          sink,
-        });
+        const sink = opts.createSink ? await opts.createSink(prePath, enriched) : undefined;
+        const result =
+          enriched.kind === "music-videos"
+            ? await this.downloadMusicVideo(enriched.id, {
+                ...opts,
+                songMeta: enriched,
+                sink,
+                videoQuality: opts.videoQuality,
+              })
+            : await this.downloadTrack(enriched.id, {
+                ...opts,
+                songMeta: enriched,
+                sink,
+              });
         if (opts.onSidecar) {
           for (const sc of result.sidecars) {
-            await opts.onSidecar(result.suggestedPath, sc, song);
+            await opts.onSidecar(result.suggestedPath, sc, enriched);
           }
         }
         succeeded.push(result);
@@ -685,6 +1429,19 @@ export class Downloader {
       }
     });
 
-    return { succeeded, failed };
+    return {
+      succeeded,
+      failed,
+      m3u8Playlist: opts.exportM3u8
+        ? renderM3u8Playlist(
+            succeeded.map((t) => ({
+              path: t.suggestedPath,
+              durationSec: t.durationSec,
+              artist: t.tags.artist,
+              title: t.tags.title,
+            })),
+          )
+        : undefined,
+    };
   }
 }

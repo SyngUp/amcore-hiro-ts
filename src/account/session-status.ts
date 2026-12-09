@@ -89,3 +89,328 @@ export function sessionExpiredError(op: string, failure: SessionFailure): CoreEr
 export function reauthRequiredError(op: string, detail = "fresh authentication required"): CoreError {
   return new CoreError("signIn", op, detail, { failureType: "5008", status: 401 });
 }
+
+// --- Subscription status evaluation & dispatch refusal diagnostics (Hiro + amcore-hiro-go aligned) ---
+
+export const SUBSCRIPTION_STATUS_ENDPOINT = "getSubscriptionStatusSrv";
+export const ACCOUNT_FLAGS_ENDPOINT = "account-flags";
+
+export type SubscriptionState =
+  | "active"
+  | "expired"
+  | "inactive"
+  | "unknown"
+  | "account_ok"
+  | "session_expired"
+  | "unavailable";
+
+export interface SubscriptionStatus {
+  state: SubscriptionState;
+  active: boolean | null;
+  rawStatus?: string;
+  expiresAtMs?: number;
+  reason?: string;
+  source?: string;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array)
+    ? (v as Record<string, unknown>)
+    : undefined;
+}
+
+function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? Math.trunc(raw) : Math.trunc(raw * 1000);
+  }
+  if (typeof raw === "bigint" && raw > 0n) {
+    const n = Number(raw);
+    return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return undefined;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      if (Number.isFinite(n) && n > 0) return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+    }
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Evaluates subscription status from a Store session account dict,
+ * `getSubscriptionStatusSrv` response, or `account-flags` response.
+ * Trusts live `Enabled` status and Family Sharing entitlements over stale `expirationDate`.
+ */
+export function evaluateSubscriptionStatus(
+  doc: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
+  source = "session",
+): SubscriptionStatus {
+  if (!doc) {
+    return { state: "unknown", active: null, source };
+  }
+
+  const subDoc = asRecord(doc.subscriptionStatus) ?? doc;
+  const family = asRecord(subDoc.family) ?? asRecord(doc.family);
+  const termsList = Array.isArray(subDoc.terms) ? subDoc.terms : [];
+
+  const expiresAtMs =
+    parseTimestampMs(subDoc.expirationDate) ??
+    parseTimestampMs(subDoc.expiresAt) ??
+    parseTimestampMs(subDoc.expirationTime) ??
+    parseTimestampMs(doc.expirationDate);
+
+  const rawStatusStr =
+    cleanCode(subDoc.status) ||
+    cleanCode(subDoc.subscriptionStatus) ||
+    cleanCode(subDoc.state);
+  const lowStatus = rawStatusStr.toLowerCase();
+
+  // Check active Family Sharing entitlement first.
+  const hasFamilyActive =
+    subDoc.familySubscription === true ||
+    family?.hasFamily === true ||
+    family?.isInFamily === true ||
+    family?.hasFamilySubscription === true ||
+    family?.isSubscriptionShared === true;
+
+  // Check explicit `terms` entries (Apple Store often returns status="Enabled" in terms[]).
+  const hasEnabledTerm = termsList.some((item) => {
+    const t = asRecord(item);
+    if (!t) return false;
+    const s = cleanCode(t.status).toLowerCase();
+    return s === "enabled" || s === "active" || s === "subscribed";
+  });
+
+  if (lowStatus === "enabled" || lowStatus === "active" || lowStatus === "subscribed") {
+    return {
+      state: "active",
+      active: true,
+      rawStatus: rawStatusStr,
+      expiresAtMs,
+      source,
+    };
+  }
+  if (hasEnabledTerm || hasFamilyActive) {
+    return {
+      state: "active",
+      active: true,
+      rawStatus: rawStatusStr || (hasFamilyActive ? "family" : "Enabled"),
+      expiresAtMs,
+      source,
+    };
+  }
+  if (lowStatus === "disabled" || lowStatus === "inactive" || lowStatus === "cancelled" || lowStatus === "canceled") {
+    return {
+      state: "inactive",
+      active: false,
+      rawStatus: rawStatusStr,
+      expiresAtMs,
+      reason: `status=${rawStatusStr}`,
+      source,
+    };
+  }
+  if (lowStatus === "expired") {
+    return {
+      state: "expired",
+      active: false,
+      rawStatus: rawStatusStr,
+      expiresAtMs,
+      reason: "subscription expired",
+      source,
+    };
+  }
+
+  // Fallback to boolean flags in subscriptionStatus or accountFlags.
+  const flagSources = [subDoc, asRecord(doc.accountFlags), doc].filter(
+    (s): s is Record<string, unknown> => Boolean(s),
+  );
+  for (const src of flagSources) {
+    for (const bk of [
+      "isSubscriptionActive",
+      "isActive",
+      "hasSubscription",
+      "isAppleMusicSubscriber",
+      "isSubscriber",
+      "musicSubscriptionActive",
+    ]) {
+      const val = src[bk];
+      if (typeof val === "boolean") {
+        if (val) {
+          if (expiresAtMs !== undefined && expiresAtMs < nowMs) {
+            return {
+              state: "expired",
+              active: false,
+              rawStatus: `${bk}=true`,
+              expiresAtMs,
+              reason: "subscription expired",
+              source,
+            };
+          }
+          return {
+            state: "active",
+            active: true,
+            rawStatus: `${bk}=true`,
+            expiresAtMs,
+            source,
+          };
+        }
+        return {
+          state: "inactive",
+          active: false,
+          rawStatus: `${bk}=false`,
+          expiresAtMs,
+          reason: `${bk}=false`,
+          source,
+        };
+      }
+    }
+  }
+
+  if (expiresAtMs !== undefined) {
+    if (expiresAtMs > nowMs) {
+      return { state: "active", active: true, expiresAtMs, source };
+    }
+    return {
+      state: "expired",
+      active: false,
+      expiresAtMs,
+      reason: "subscription expired",
+      source,
+    };
+  }
+
+  return { state: "unknown", active: null, rawStatus: rawStatusStr || undefined, source };
+}
+
+export function serviceErrorHint(
+  errorCode?: unknown,
+  failureType?: unknown,
+  status?: unknown,
+  customerMessage?: string | null,
+): string {
+  const codes = [cleanCode(errorCode), cleanCode(failureType), cleanCode(status)].filter(Boolean);
+  for (const c of codes) {
+    switch (c) {
+      case "3058":
+        return "account reached the 10-device slot limit; list and unbind an idle slot via listDeviceSlots/removeDeviceSlot";
+      case "3046":
+      case "3076":
+      case "3077":
+        return "item is not available in the account's current storefront/region";
+      case "-22947":
+        return "two-factor authentication required; submit the 6-digit verification code";
+      case "5008":
+      case "2002":
+      case "2019":
+      case "2034":
+      case "2042":
+      case "2059":
+      case "5000":
+      case "5002":
+      case "9006":
+      case "9610":
+      case "-5000":
+        return "store session expired or rejected; re-authenticate the account";
+    }
+  }
+  if (customerMessage && customerMessage.startsWith("AMD-Action:subPlaybackDispatch")) {
+    return "transient AMD clock/OTP sync refusal; verify system clock or retry with synced authoritative time";
+  }
+  return "";
+}
+
+export function extractDialogMessage(doc: Record<string, unknown> | null | undefined): string {
+  if (!doc) return "";
+  const dialog = doc.dialog;
+  if (typeof dialog === "string" && dialog.trim()) return dialog.trim().slice(0, 200);
+  const d = asRecord(dialog);
+  if (!d) return "";
+  const parts: string[] = [];
+  for (const key of ["message", "explanation", "title"]) {
+    const val = cleanCode(d[key]);
+    if (val && !parts.includes(val)) parts.push(val.slice(0, 200));
+  }
+  return parts.join(" — ");
+}
+
+/**
+ * Returns true when subPlaybackDispatch returned a transient `AMD-Action:subPlaybackDispatch*` refusal
+ * that should be retried once after synchronizing the authoritative clock.
+ */
+export function isAmdClockRetryable(doc: Record<string, unknown> | null | undefined): boolean {
+  if (!doc) return false;
+  if (Array.isArray(doc.songList) && doc.songList.length > 0) return false;
+  if (doc["m-allowed"] !== false) return false;
+  if (cleanCode(doc.failureType)) return false;
+  return cleanCode(doc.customerMessage).startsWith("AMD-Action:subPlaybackDispatch");
+}
+
+export interface DispatchDiagnostic {
+  failureType?: string;
+  errorCode?: string;
+  status?: string;
+  mAllowed?: false;
+  customerMessage?: string;
+  dialogMessage?: string;
+  hint?: string;
+}
+
+export function diagnoseDispatchDocument(
+  doc: Record<string, unknown> | null | undefined,
+): DispatchDiagnostic | null {
+  if (!doc) return null;
+  const failureType = cleanCode(doc.failureType);
+  const errorCode = cleanCode(doc.errorCode);
+  const statusStr = cleanCode(doc.status);
+  const hasNonzeroErr = Boolean(errorCode && errorCode !== "0");
+  const hasNonzeroStatus = Boolean(statusStr && statusStr !== "0");
+  const mAllowed = doc["m-allowed"];
+  const customerMessage = cleanCode(doc.customerMessage);
+  const dialogMessage = extractDialogMessage(doc);
+  const hint = serviceErrorHint(doc.errorCode, doc.failureType, doc.status, customerMessage || null);
+  if (
+    !failureType &&
+    !hasNonzeroErr &&
+    !hasNonzeroStatus &&
+    mAllowed !== false &&
+    !customerMessage &&
+    !dialogMessage &&
+    !hint
+  ) {
+    return null;
+  }
+  return {
+    failureType: failureType || undefined,
+    errorCode: hasNonzeroErr ? errorCode : undefined,
+    status: hasNonzeroStatus ? statusStr : undefined,
+    mAllowed: mAllowed === false ? false : undefined,
+    customerMessage: customerMessage || undefined,
+    dialogMessage: dialogMessage || undefined,
+    hint: hint || undefined,
+  };
+}
+
+export function formatDispatchFailure(
+  doc: Record<string, unknown> | null | undefined,
+  defaultMessage = "subPlaybackDispatch returned no playlist URL",
+): { message: string; diagnostic: DispatchDiagnostic | null } {
+  const diag = diagnoseDispatchDocument(doc);
+  if (!diag) return { message: defaultMessage, diagnostic: null };
+  const parts: string[] = [];
+  if (diag.failureType) parts.push(`failureType=${diag.failureType}`);
+  if (diag.errorCode) parts.push(`errorCode=${diag.errorCode}`);
+  if (diag.status) parts.push(`status=${diag.status}`);
+  if (diag.mAllowed === false) parts.push("m-allowed=false");
+  if (diag.customerMessage) parts.push(`customerMessage=${diag.customerMessage}`);
+  if (diag.dialogMessage) parts.push(`dialog=${diag.dialogMessage}`);
+  const base = parts.length > 0 ? `subPlaybackDispatch rejected (${parts.join(", ")})` : defaultMessage;
+  return {
+    message: diag.hint ? `${base} — ${diag.hint}` : base,
+    diagnostic: diag,
+  };
+}

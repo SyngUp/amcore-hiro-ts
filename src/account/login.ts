@@ -5,6 +5,7 @@ import { plistEncode, type PlistDict } from "../util/plist.js";
 import type { DeviceProfileFile, SessionCookie, StoreSessionFile } from "../store/types.js";
 import { utf8 } from "../util/bytes.js";
 import { machineIDHeaderFromState, otpHeaderFromState } from "./adi.js";
+import { AuthoritativeClock } from "./clock.js";
 import {
   DEFAULT_AGENT,
   DEFAULT_STOREFRONT,
@@ -13,6 +14,7 @@ import {
   provisionStore,
 } from "./provisioning.js";
 import { openSAPSession, type SAPSession } from "./sap.js";
+import { extractDialogMessage, serviceErrorHint } from "./session-status.js";
 
 export class TwoFactorRequiredError extends Error {
   constructor(message = "需要 6 位 Apple ID 双重认证验证码 (-22947)") {
@@ -88,6 +90,40 @@ export class CookieJar {
       .join("; ");
   }
 
+  mergeBodyCookies(rawURL: string, bodyCookies: unknown): void {
+    const dict = asDict(bodyCookies);
+    if (!dict) return;
+    let fallbackHost = "";
+    try {
+      fallbackHost = new URL(rawURL).hostname;
+    } catch {
+      fallbackHost = "";
+    }
+    for (const [cname, rawEntry] of Object.entries(dict)) {
+      if (!cname) continue;
+      const entry = asDict(rawEntry);
+      if (!entry) continue;
+      const cvalue = typeof entry.value === "string" ? entry.value : "";
+      if (!cvalue) continue;
+      const cdomain =
+        typeof entry.domain === "string" && entry.domain.trim()
+          ? entry.domain.trim()
+          : fallbackHost;
+      const cpath = typeof entry.path === "string" && entry.path.trim() ? entry.path.trim() : "/";
+      let expires: number | undefined;
+      if (typeof entry.expires === "string" && entry.expires.trim()) {
+        const ts = Date.parse(entry.expires.trim());
+        if (!Number.isNaN(ts)) expires = Math.floor(ts / 1000);
+      } else if (typeof entry.expires === "number" && Number.isFinite(entry.expires)) {
+        expires = Math.trunc(entry.expires);
+      }
+      this.cookies = this.cookies.filter(
+        (existing) => existing.name !== cname || existing.domain !== cdomain,
+      );
+      this.cookies.push({ name: cname, value: cvalue, domain: cdomain, path: cpath, expires });
+    }
+  }
+
   all(): SessionCookie[] {
     return this.cookies.map((c) => ({ ...c }));
   }
@@ -119,13 +155,15 @@ export class StoreAuthClient {
   private sap: SAPSession | null = null;
   private storefront: string;
   private readonly userAgent = DEFAULT_AGENT;
+  readonly clock: AuthoritativeClock;
 
   private readonly http: HttpClient;
   private readonly device: DeviceProfileFile;
 
-  constructor(http: HttpClient, device: DeviceProfileFile) {
+  constructor(http: HttpClient, device: DeviceProfileFile, clock = new AuthoritativeClock()) {
     this.http = http;
     this.device = device;
+    this.clock = clock;
     this.storefront = device.storefront || "143441";
   }
 
@@ -137,6 +175,7 @@ export class StoreAuthClient {
       headers: { "User-Agent": this.userAgent },
       signal,
     });
+    this.clock.updateFromResponse(STORE_BAG_URL, resp.headers);
     if (resp.status !== 200) throw new Error(`auth: load bag HTTP ${resp.status}`);
     let doc = decodePlistOrJSON(resp.body);
     const ub = asDict(doc.urlBag);
@@ -148,7 +187,7 @@ export class StoreAuthClient {
   }
 
   baseHeaders(): Record<string, string> {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.clock.nowSeconds();
     return {
       "User-Agent": this.userAgent,
       "Content-Type": "application/x-apple-plist",
@@ -228,6 +267,7 @@ export class StoreAuthClient {
         signal: opts?.signal,
       });
       jar.updateFromHeaders(authURL, resp.headers);
+      this.clock.updateFromResponse(authURL, resp.headers);
 
       if (resp.status === 302 || resp.status === 307) {
         const loc = header(resp, "location");
@@ -244,17 +284,22 @@ export class StoreAuthClient {
 
       const res = decodePlistOrJSON(resp.body);
       const action = asDict(res.action);
+      const actionKind = stringField(action, "kind");
       const mAllowed = res["m-allowed"] === true;
       const dsid = stringField(res, "dsPersonId");
       const pwTok = stringField(res, "passwordToken");
 
-      if (mAllowed && stringField(action, "kind") === "SetUserAndReset" && dsid && pwTok) {
+      // Native endpoints may confirm a session directly (m-allowed + dsPersonId/passwordToken)
+      // without wrapping a SetUserAndReset action (Hiro d2c8a1a).
+      const accepted = mAllowed && (actionKind === "SetUserAndReset" || !action || !actionKind);
+      if (accepted && dsid && pwTok) {
+        jar.mergeBodyCookies(authURL, res.cookies);
         const sf =
           header(resp, "x-set-apple-store-front") ||
           header(resp, "x-apple-store-front") ||
           this.storefront ||
           DEFAULT_STOREFRONT;
-        return {
+        const sessionOut: StoreSessionFile = {
           dsid,
           passwordToken: pwTok,
           storefront: sf,
@@ -263,11 +308,17 @@ export class StoreAuthClient {
           guid,
           machine_id: machineIDHeaderFromState(this.device.state),
         };
+        const subStatus = asDict(res.subscriptionStatus);
+        if (subStatus) sessionOut.subscriptionStatus = subStatus as Record<string, unknown>;
+        const acctFlags = asDict(res.accountFlags);
+        if (acctFlags) sessionOut.accountFlags = acctFlags as Record<string, unknown>;
+        return sessionOut;
       }
 
       const errCode = stringField(res, "errorCode");
       const failure = stringField(res, "failureType");
       const custMsg = stringField(res, "customerMessage");
+      const statusStr = stringField(res, "status");
       if (errCode === "-22947" || (!failure && custMsg === "MZFinance.BadLogin.Configurator_message")) {
         if (code) throw new Error("验证码无效或已过期 (-22947)");
         if (!opts?.onTwoFactorRequired) throw new TwoFactorRequiredError();
@@ -281,9 +332,20 @@ export class StoreAuthClient {
         retried = true;
         continue;
       }
-      throw new Error(
-        `登录失败 (${custMsg || `failure=${failure || "-"} errorCode=${errCode || "-"}`})`,
-      );
+      const parts: string[] = [];
+      if (failure) parts.push(`failure ${failure}`);
+      if (errCode) parts.push(`errorCode ${errCode}`);
+      parts.push(`customer ${custMsg || "-"}`);
+      parts.push(`action ${actionKind || "-"}`);
+      if (statusStr && statusStr !== "0") parts.push(`status ${statusStr}`);
+      const dialog = asDict(res.dialog);
+      const dialogKind = stringField(dialog, "kind") || stringField(dialog, "type");
+      if (dialogKind) parts.push(`dialog ${dialogKind}`);
+      const dialogMsg = extractDialogMessage(res as Record<string, unknown>);
+      if (dialogMsg) parts.push(`message ${dialogMsg}`);
+      const hint = serviceErrorHint(errCode, failure, statusStr, custMsg);
+      const base = `登录失败 (${parts.join(", ")})`;
+      throw new Error(hint ? `${base} — ${hint}` : base);
     }
   }
 }

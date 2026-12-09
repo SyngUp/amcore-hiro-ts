@@ -22,6 +22,59 @@ export interface AlacPacketInspection {
   cleanPadding: boolean;
 }
 
+export interface AlacRepairReport {
+  totalPackets: number;
+  escapeFrames: number;
+  damagedEscapeFrames: number;
+  invisibleDamagedFrames: number;
+  patchedPackets: number;
+  concealedEscapeFrames: number;
+  /** 1-based packet indices of damaged escape frames (or patched non-escape frames). */
+  damagedFrameIndices: number[];
+  samplesPerFrame: number;
+  /** Honest fidelity flag: false whenever any upstream escape-frame damage was detected. */
+  bitPerfect: boolean;
+}
+
+export function isAlacPacketValid(st: AlacPacketInspection): boolean {
+  return st.bodyEndBit >= 0;
+}
+
+export function isAlacDamagedEscape(st: AlacPacketInspection): boolean {
+  return st.bodyEndBit >= 0 && st.isEscape && (!st.hasEndTag || !st.cleanPadding);
+}
+
+export function isAlacInvisibleDamagedEscape(st: AlacPacketInspection): boolean {
+  return isAlacDamagedEscape(st) && st.hasEndTag;
+}
+
+export function alacNeedsRepair(st: AlacPacketInspection): boolean {
+  if (st.bodyEndBit < 0 || st.trailingPadBits < 0) return false;
+  if (!st.hasEndTag) return true;
+  return st.isEscape && !st.cleanPadding && st.trailingPadBits <= 8;
+}
+
+export function isAlacCleanTerminator(st: AlacPacketInspection): boolean {
+  if (st.bodyEndBit < 0 || !st.hasEndTag || st.trailingPadBits < 0 || st.trailingPadBits > 8) {
+    return false;
+  }
+  return st.isEscape ? st.cleanPadding : true;
+}
+
+export function createEmptyAlacRepairReport(samplesPerFrame = 0): AlacRepairReport {
+  return {
+    totalPackets: 0,
+    escapeFrames: 0,
+    damagedEscapeFrames: 0,
+    invisibleDamagedFrames: 0,
+    patchedPackets: 0,
+    concealedEscapeFrames: 0,
+    damagedFrameIndices: [],
+    samplesPerFrame,
+    bitPerfect: true,
+  };
+}
+
 export function parseAlacCookie(cookie: Uint8Array): AlacParams {
   if (cookie.byteLength < 24) throw new Error("mp4: ALAC config atom too short");
   // Standard fullbox-prefixed 28-byte alac cookie (4B version/flags + 24B config)

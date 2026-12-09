@@ -7,10 +7,13 @@ import { parseAudioMaster, parseMediaPlaylist, selectAudioVariant, type MediaPla
 import type { Manager } from "../manager.js";
 import {
   decryptFragmentDetailed,
+  parseTencEntries,
+  rebaseFragmentTfdt,
   transformInitSegment,
   type DecryptedFragmentResult,
   type FragmentKeyset,
   type KeyIV,
+  type TencInfo,
 } from "../mp4/index.js";
 import { fetchDirectWithFallback, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import type { RadioAsset, RadioStationInfo } from "../radio.js";
@@ -65,6 +68,7 @@ export class RadioStreamController {
   private lastSequence = -1;
   private activeKeyUri = "";
   private activeKey: KeyIV | null = null;
+  private activeTenc: Map<number, TencInfo> | undefined;
   private keyCache = new Map<string, KeyIV>();
   private nextRebasedTfdt = 0n;
 
@@ -138,15 +142,20 @@ export class RadioStreamController {
     });
     const playlist: MediaPlaylist = parseMediaPlaylist(fromUtf8(resp.body), mediaUrl);
 
-    // Prefetch any new skd://linear/ FairPlay keys advertised in this playlist window.
-    for (const keyUri of playlist.keys) {
-      if (!keyUri || keyUri.includes("P000000000") || this.keyCache.has(keyUri)) continue;
-      const fetched = await this.opts.manager.radioKey(keyUri, this.opts.asset.certUrl, {
-        selector: this.opts.selector,
-        keyServerUrl: this.opts.asset.keyServerUrl,
-        signal,
-      });
-      this.keyCache.set(keyUri, { key: fetched.key, iv: fetched.iv });
+    // Prefetch any new FairPlay keys advertised in this playlist window (when DRM is enabled).
+    const hasDrm = this.opts.asset.hasDrm !== false;
+    if (hasDrm) {
+      for (const keyUri of playlist.keys) {
+        if (!keyUri || keyUri.includes("P000000000") || this.keyCache.has(keyUri)) continue;
+        const fetched = await this.opts.manager.radioKey(keyUri, this.opts.asset.certUrl, {
+          selector: this.opts.selector,
+          keyServerUrl: this.opts.asset.keyServerUrl,
+          stationId: this.opts.station.stationId,
+          queryParameters: this.opts.asset.keyServerQueryParameters,
+          signal,
+        });
+        this.keyCache.set(keyUri, { key: fetched.key, iv: fetched.iv });
+      }
     }
 
     // Start near the live edge on first poll (last 2 segments for fast start without starvation).
@@ -173,18 +182,22 @@ export class RadioStreamController {
           signal,
           onTrace: this.opts.onTrace,
         });
+        const parsedTenc = parseTencEntries(initResp.body);
+        this.activeTenc = parsedTenc.size > 0 ? parsedTenc : undefined;
         const cleanInit = transformInitSegment(initResp.body, 0);
         this.lastMapUri = seg.mapURI;
         this.opts.onInitSegment?.(cleanInit, seg.mapURI);
       }
 
-      // Resolve key for this segment.
-      if (seg.keyURI && seg.keyURI !== this.activeKeyUri) {
+      // Resolve key for this segment (clear segments skip DRM).
+      if (hasDrm && seg.keyURI && seg.keyURI !== this.activeKeyUri) {
         let kv = this.keyCache.get(seg.keyURI);
         if (!kv) {
           const fetched = await this.opts.manager.radioKey(seg.keyURI, this.opts.asset.certUrl, {
             selector: this.opts.selector,
             keyServerUrl: this.opts.asset.keyServerUrl,
+            stationId: this.opts.station.stationId,
+            queryParameters: this.opts.asset.keyServerQueryParameters,
             signal,
           });
           kv = { key: fetched.key, iv: fetched.iv };
@@ -195,7 +208,7 @@ export class RadioStreamController {
         this.opts.onKeyRotated?.(seg.keyURI);
       }
 
-      // Fetch encrypted CMAF segment.
+      // Fetch CMAF segment.
       const segResp = await fetchDirectWithFallback({
         label: "radio-seg.m4s",
         url: seg.uri,
@@ -206,19 +219,36 @@ export class RadioStreamController {
         onTrace: this.opts.onTrace,
       });
 
-      const keyset: FragmentKeyset = this.activeKey
-        ? { byDescIndex: new Map([[1, this.activeKey]]), fallback: this.activeKey, defaultDescIndex: 1 }
-        : {
-            byDescIndex: new Map(),
-            fallback: { key: new Uint8Array(16), iv: new Uint8Array(16) },
-            defaultDescIndex: 1,
-          };
+      let decrypted: DecryptedFragmentResult;
+      if (!hasDrm || !seg.keyURI) {
+        const rebased = rebaseFragmentTfdt(segResp.body, this.nextRebasedTfdt);
+        decrypted = {
+          fragmentBytes: rebased,
+          samples: [],
+          baseDecodeTime: this.nextRebasedTfdt,
+          totalDuration: BigInt(Math.round((seg.duration || 0) * 44100)),
+        };
+      } else {
+        const keyset: FragmentKeyset = this.activeKey
+          ? {
+              byDescIndex: new Map([[1, this.activeKey]]),
+              fallback: this.activeKey,
+              defaultDescIndex: 1,
+              tencByDescIndex: this.activeTenc,
+            }
+          : {
+              byDescIndex: new Map(),
+              fallback: { key: new Uint8Array(16), iv: new Uint8Array(16) },
+              defaultDescIndex: 1,
+              tencByDescIndex: this.activeTenc,
+            };
 
-      const decrypted = decryptFragmentDetailed(segResp.body, keyset, {
-        extractSamples: true,
-        emitFragmentBytes: true,
-        rebaseTfdt: this.nextRebasedTfdt,
-      });
+        decrypted = decryptFragmentDetailed(segResp.body, keyset, {
+          extractSamples: true,
+          emitFragmentBytes: true,
+          rebaseTfdt: this.nextRebasedTfdt,
+        });
+      }
       this.nextRebasedTfdt += decrypted.totalDuration;
       this.lastSequence = seg.mediaSequence;
       processed++;

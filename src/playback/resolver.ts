@@ -6,14 +6,22 @@ import type { AmpApiClient } from "../ampapi/client.js";
 import type { DispatchTrackMetadata } from "../client.js";
 import {
   Codec,
+  isAudioGroupQuality,
   parseAudioMaster,
   parseMediaPlaylist,
   selectAudioVariant,
+  validateQualityPriority,
   type AudioVariant,
   type MediaPlaylist,
 } from "../hls/audio.js";
 import type { Manager } from "../manager.js";
-import { readLoudness, transformInitSegment, type Loudness } from "../mp4/index.js";
+import {
+  parseTencEntries,
+  readLoudness,
+  transformInitSegment,
+  type Loudness,
+  type TencInfo,
+} from "../mp4/index.js";
 import { fetchDirectWithFallback, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import type { RadioAsset, RadioStationInfo } from "../radio.js";
 import { fromUtf8 } from "../util/bytes.js";
@@ -24,8 +32,10 @@ export type PlaybackKind = "catalog" | "library" | "upload" | "radio";
 export interface PlaybackRequest {
   id: string;
   kind: PlaybackKind;
-  /** "efficient" | "high" | "lossless" | "hires" | "atmos-headphones" | "atmos-speakers" | "hires+headphones" etc. */
+  /** Tier ("efficient" | "high" | "lossless" | "hires" | "atmos-headphones" | "atmos-speakers" | "alac" | "ac3" | "auto") or exact HLS `audio-*` GROUP-ID. */
   quality: string;
+  /** Optional ordered fallback chain of quality tiers and/or `audio-*` group IDs (Hiro a46e638). */
+  qualityPriority?: string[];
   /** Marks speculative next-track prefetch so it yields priority to active playback. */
   ahead?: boolean;
   selector?: string;
@@ -46,6 +56,10 @@ export interface ResolvedStream {
   noAtmos: boolean;
   durationSec: number;
   loudness?: Loudness;
+  /** Raw encrypted init segment bytes (before sinf stripping). */
+  rawInit?: Uint8Array;
+  /** Parsed 1-based tenc protection entries from rawInit (used for pattern/subsample CBCS). */
+  tencByDescIndex?: Map<number, TencInfo>;
   /** Clean plaintext fMP4 init segment (for FairPlay catalog/library streams). */
   cleanInit?: Uint8Array;
   /** Parsed media playlist (for FairPlay catalog/library streams). */
@@ -78,8 +92,11 @@ interface QualityCandidate {
 
 export function parseQualityAsk(raw: string): QualityAsk {
   const s = raw.trim().toLowerCase();
-  if (s === "atmos-headphones") return { level: "high", atmos: "headphones", directAtmos: true };
-  if (s === "atmos-speakers") return { level: "high", atmos: "speakers", directAtmos: true };
+  if (s === "atmos-headphones" || s === "binaural") return { level: "high", atmos: "headphones", directAtmos: true };
+  if (s === "atmos-speakers" || s === "downmix") return { level: "high", atmos: "speakers", directAtmos: true };
+  if (s === "hi-res" || s === "hires" || s === "auto") return { level: "hires", atmos: "", directAtmos: false };
+  if (s === "alac" || s === "lossless") return { level: "lossless", atmos: "", directAtmos: false };
+  if (s === "aac") return { level: "high", atmos: "", directAtmos: false };
   const [lvlRaw, atmosRaw = ""] = s.split("+");
   const atmos = atmosRaw === "headphones" || atmosRaw === "speakers" ? atmosRaw : "";
   const level =
@@ -87,6 +104,21 @@ export function parseQualityAsk(raw: string): QualityAsk {
       ? lvlRaw
       : "high";
   return { level, atmos, directAtmos: false };
+}
+
+function buildCandidatesForSpec(spec: string): QualityCandidate[] {
+  const trimmed = spec.trim();
+  if (isAudioGroupQuality(trimmed)) {
+    return [{ quality: trimmed, codec: trimmed, atmos: trimmed.toLowerCase().includes("atmos") }];
+  }
+  const low = trimmed.toLowerCase();
+  if (low === "atmos" || low === "ec3") {
+    return [{ quality: "atmos", codec: Codec.EC3, atmos: true }];
+  }
+  if (low === "ac3") {
+    return [{ quality: "ac3", codec: Codec.AC3, atmos: false }];
+  }
+  return buildQualityCandidates(parseQualityAsk(trimmed));
 }
 
 export function buildQualityCandidates(ask: QualityAsk): QualityCandidate[] {
@@ -209,7 +241,14 @@ export class PlaybackResolver {
     });
     const variants = parseAudioMaster(fromUtf8(masterResp.body), dispatch.masterUrl);
     const ask = parseQualityAsk(req.quality);
-    const candidates = buildQualityCandidates(ask);
+    const priorityChain =
+      req.qualityPriority && req.qualityPriority.length > 0
+        ? validateQualityPriority(req.qualityPriority)
+        : [req.quality];
+    const candidates: QualityCandidate[] = [];
+    for (const spec of priorityChain) {
+      candidates.push(...buildCandidatesForSpec(spec));
+    }
 
     let chosen: { candidate: QualityCandidate; variant: AudioVariant } | null = null;
     for (const cand of candidates) {
@@ -243,6 +282,8 @@ export class PlaybackResolver {
     const mediaPlaylist = parseMediaPlaylist(fromUtf8(mediaResp.body), chosen.variant.uri);
 
     // Fetch only the init segment (typically 1-4 KiB) upfront to extract ludt loudness and clean stsd.
+    let rawInit: Uint8Array | undefined;
+    let tencByDescIndex: Map<number, TencInfo> | undefined;
     let cleanInit: Uint8Array | undefined;
     let loudness: Loudness | undefined;
     if (mediaPlaylist.mediaURI) {
@@ -268,7 +309,9 @@ export class PlaybackResolver {
         signal: req.signal,
         onTrace: req.onTrace,
       });
-      const rawInit = initResp.body;
+      rawInit = initResp.body;
+      const tenc = parseTencEntries(rawInit);
+      if (tenc.size > 0) tencByDescIndex = tenc;
       const lr = readLoudness(rawInit);
       if (lr.ok) loudness = lr.loudness;
       cleanInit = transformInitSegment(rawInit, mediaPlaylist.duration);
@@ -286,6 +329,8 @@ export class PlaybackResolver {
       noAtmos: Boolean(ask.atmos) && !chosen.candidate.atmos,
       durationSec: mediaPlaylist.duration,
       loudness,
+      rawInit,
+      tencByDescIndex,
       cleanInit,
       mediaPlaylist,
       fpsCertUrl: dispatch.fpsCertUrl,

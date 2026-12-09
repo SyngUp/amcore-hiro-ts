@@ -6,22 +6,280 @@
 // plus tfdt timestamp rebasing for continuous live radio CMAF streams.
 
 import { Aes128CbcDecrypter } from "../crypto/aes.js";
-import { concat, putU32be, putU64be, u32be, u64be } from "../util/bytes.js";
+import { concat, putU32be, putU64be, u16be, u32be, u64be } from "../util/bytes.js";
 import { Mp4BoxChunker, eachBox, findChild, writeBox, type Box } from "./box.js";
 import type { PlausibilityCheckFn } from "./plausible.js";
 
 const SIMPLE_CONTAINERS = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "mvex", "udta", "wave"]);
 const REMOVE_EVERYWHERE = new Set(["pssh"]);
+const ENCRYPTED_SAMPLE_ENTRIES = new Set(["enca", "encv", "encs", "enct", "drms", "drmi"]);
+const SAMPLE_ENTRY_FALLBACK_ALIAS: Record<string, string> = {
+  enca: "alac",
+  encv: "avc1",
+  encs: "mp4a",
+  enct: "tx3g",
+  drms: "mp4a",
+  drmi: "avc1",
+};
 const td = new TextDecoder();
 
-function extractFrma(buf: Uint8Array, sinf: Box): string {
+export interface TencInfo {
+  version: number;
+  isProtected: boolean;
+  ivSize: number;
+  kid: Uint8Array;
+  cryptByteBlock: number;
+  skipByteBlock: number;
+  constantIv: Uint8Array;
+}
+
+export interface SubsampleRange {
+  clearBytes: number;
+  encryptedBytes: number;
+}
+
+export interface SencEntry {
+  iv: Uint8Array;
+  subsamples: SubsampleRange[];
+}
+
+function sampleEntryChildStart(buf: Uint8Array, boxType: string, dataStart: number, end: number): number {
+  const preferred = boxType === "encv" || boxType === "avc1" || boxType === "hvc1" || boxType === "hev1" || boxType === "dvh1" || boxType === "drmi" ? 78 : 28;
+  for (const skip of [preferred, 8]) {
+    const pos = dataStart + skip;
+    if (pos + 8 > end) continue;
+    try {
+      let lastEnd = pos;
+      let count = 0;
+      eachBox(buf, pos, end, (ch) => {
+        lastEnd = ch.end;
+        count++;
+      });
+      if (count > 0 && lastEnd === end) return pos;
+    } catch {
+      // try fallback skip
+    }
+  }
+  return dataStart + preferred;
+}
+
+function decodeTencPayload(buf: Uint8Array, dataStart: number, end: number): TencInfo {
+  if (end - dataStart < 24) throw new Error("mp4: tenc box too short");
+  const version = buf[dataStart]!;
+  const pattern = version > 0 ? buf[dataStart + 5]! : 0;
+  const isProtected = buf[dataStart + 6]! !== 0;
+  const ivSize = buf[dataStart + 7]!;
+  const kid = buf.slice(dataStart + 8, dataStart + 24);
+  let constantIv = new Uint8Array(0);
+  if (isProtected && ivSize === 0 && end - dataStart > 24) {
+    const constLen = buf[dataStart + 24]!;
+    if (end - dataStart < 25 + constLen) throw new Error("mp4: tenc constant IV truncated");
+    constantIv = buf.slice(dataStart + 25, dataStart + 25 + constLen);
+  }
+  return {
+    version,
+    isProtected,
+    ivSize,
+    kid,
+    cryptByteBlock: (pattern >>> 4) & 0x0f,
+    skipByteBlock: pattern & 0x0f,
+    constantIv,
+  };
+}
+
+/**
+ * Parses 1-based `sample_description_index -> TencInfo` from an init segment's `stsd` box.
+ * Supports both audio (`enca`) and video (`encv`) sample entries.
+ */
+export function parseTencEntries(init: Uint8Array): Map<number, TencInfo> {
+  const out = new Map<number, TencInfo>();
+  const moov = findChild(init, 0, init.byteLength, "moov");
+  if (!moov) return out;
+  const trak = findChild(init, moov.dataStart, moov.end, "trak");
+  if (!trak) return out;
+  const mdia = findChild(init, trak.dataStart, trak.end, "mdia");
+  if (!mdia) return out;
+  const minf = findChild(init, mdia.dataStart, mdia.end, "minf");
+  if (!minf) return out;
+  const stbl = findChild(init, minf.dataStart, minf.end, "stbl");
+  if (!stbl) return out;
+  const stsd = findChild(init, stbl.dataStart, stbl.end, "stsd");
+  if (!stsd || stsd.end - stsd.dataStart < 8) return out;
+
+  let index = 0;
+  eachBox(init, stsd.dataStart + 8, stsd.end, (entry) => {
+    index++;
+    const childStart = sampleEntryChildStart(init, entry.type, entry.dataStart, entry.end);
+    if (childStart >= entry.end) return;
+    eachBox(init, childStart, entry.end, (sinf) => {
+      if (sinf.type !== "sinf") return;
+      const schi = findChild(init, sinf.dataStart, sinf.end, "schi");
+      if (!schi) return;
+      const tenc = findChild(init, schi.dataStart, schi.end, "tenc");
+      if (!tenc) return;
+      out.set(index, decodeTencPayload(init, tenc.dataStart, tenc.end));
+    });
+  });
+  return out;
+}
+
+/** Parses per-sample IVs and subsample encryption ranges from a `senc` box. */
+export function parseSenc(buf: Uint8Array, senc: Box, ivSize = 16): SencEntry[] {
+  const p = senc.dataStart;
+  if (senc.end - p < 8) return [];
+  const flags = u32be(buf, p) & 0xffffff;
+  const count = u32be(buf, p + 4);
+  let q = p + 8;
+  const entries: SencEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    let iv = new Uint8Array(0);
+    if (ivSize > 0) {
+      if (q + ivSize > senc.end) break;
+      iv = buf.slice(q, q + ivSize);
+      q += ivSize;
+    }
+    const subsamples: SubsampleRange[] = [];
+    if (flags & 0x000002) {
+      if (q + 2 > senc.end) break;
+      const subCount = u16be(buf, q);
+      q += 2;
+      for (let s = 0; s < subCount; s++) {
+        if (q + 6 > senc.end) break;
+        const clearBytes = u16be(buf, q);
+        const encryptedBytes = u32be(buf, q + 2);
+        q += 6;
+        subsamples.push({ clearBytes, encryptedBytes });
+      }
+    }
+    entries.push({ iv, subsamples });
+  }
+  return entries;
+}
+
+function normalizeIv16(iv: Uint8Array): Uint8Array {
+  if (iv.byteLength === 16) return iv;
+  if (iv.byteLength === 8) {
+    const full = new Uint8Array(16);
+    full.set(iv, 0);
+    return full;
+  }
+  throw new Error(`mp4: CBCS sample IV must be 8 or 16 bytes, got ${iv.byteLength}`);
+}
+
+/**
+ * Decrypts one CBCS-encrypted sample in-place or into a new buffer, supporting:
+ * - Full-sample CBC (audio fast path)
+ * - Pattern-mode CBCS (`cryptBlocks:skipBlocks`, e.g. 1:9 video CBCS)
+ * - Compact decrypt-scatter for multi-subsample unpatterned CBCS (`cryptBlocks=0, skipBlocks=0`,
+ *   Hiro b116b0d) so 16-byte CBC blocks spanning subsample boundaries stay continuous.
+ */
+export function decryptSubsamples(
+  sample: Uint8Array,
+  iv: Uint8Array,
+  keyOrDecrypter: Uint8Array | Aes128CbcDecrypter,
+  subsamples: readonly SubsampleRange[] = [],
+  cryptBlocks = 0,
+  skipBlocks = 0,
+): Uint8Array {
+  const fullIv = normalizeIv16(iv);
+  const dec =
+    keyOrDecrypter instanceof Aes128CbcDecrypter
+      ? keyOrDecrypter
+      : new Aes128CbcDecrypter(keyOrDecrypter);
+
+  // Fast path: full-sample unpatterned CBCS.
+  if (subsamples.length === 0 && cryptBlocks === 0 && skipBlocks === 0) {
+    const out = sample.slice();
+    const aligned = out.byteLength & ~15;
+    if (aligned > 0) dec.decryptBlocks(fullIv, out.subarray(0, aligned), out.subarray(0, aligned), aligned);
+    return out;
+  }
+
+  const effectiveSubs: readonly SubsampleRange[] =
+    subsamples.length > 0 ? subsamples : [{ clearBytes: 0, encryptedBytes: sample.byteLength }];
+
+  // Compact decrypt-scatter for multi-subsample unpatterned CBCS (Hiro b116b0d).
+  if (cryptBlocks === 0 && skipBlocks === 0 && effectiveSubs.length > 1) {
+    let totalEnc = 0;
+    const positions: Array<{ start: number; size: number }> = [];
+    let cursor = 0;
+    for (const sub of effectiveSubs) {
+      cursor += sub.clearBytes;
+      const start = cursor;
+      cursor += sub.encryptedBytes;
+      if (cursor > sample.byteLength) {
+        throw new Error(`mp4: subsample range exceeds sample (${cursor} > ${sample.byteLength})`);
+      }
+      positions.push({ start, size: sub.encryptedBytes });
+      totalEnc += sub.encryptedBytes;
+    }
+    const encrypted = new Uint8Array(totalEnc);
+    let encOff = 0;
+    for (const pos of positions) {
+      encrypted.set(sample.subarray(pos.start, pos.start + pos.size), encOff);
+      encOff += pos.size;
+    }
+    const aligned = totalEnc & ~15;
+    if (aligned > 0) {
+      dec.decryptBlocks(fullIv, encrypted.subarray(0, aligned), encrypted.subarray(0, aligned), aligned);
+    }
+    const out = sample.slice();
+    let scatterOff = 0;
+    for (const pos of positions) {
+      out.set(encrypted.subarray(scatterOff, scatterOff + pos.size), pos.start);
+      scatterOff += pos.size;
+    }
+    return out;
+  }
+
+  // Standard single-subsample or patterned CBCS (e.g. 1:9 video CBCS).
+  const out = sample.slice();
+  let cursor = 0;
+  for (const sub of effectiveSubs) {
+    cursor += sub.clearBytes;
+    const encStart = cursor;
+    cursor += sub.encryptedBytes;
+    if (cursor > sample.byteLength) {
+      throw new Error(`mp4: subsample range exceeds sample (${cursor} > ${sample.byteLength})`);
+    }
+    if (sub.encryptedBytes < 16) continue;
+    if (cryptBlocks === 0 || skipBlocks === 0) {
+      const aligned = sub.encryptedBytes & ~15;
+      if (aligned > 0) {
+        const view = out.subarray(encStart, encStart + aligned);
+        dec.decryptBlocks(fullIv, view, view, aligned);
+      }
+    } else {
+      // ISO/IEC 23001-7 CBCS pattern encryption: IV resets at every subsample,
+      // decrypt `cryptBlocks` 16-byte blocks then skip `skipBlocks` 16-byte blocks.
+      // CBC chaining continues across encrypted stripes within the subsample.
+      const cryptBytes = cryptBlocks * 16;
+      const skipBytes = skipBlocks * 16;
+      let chainIv: Uint8Array = fullIv;
+      let pos = encStart;
+      const encEnd = encStart + sub.encryptedBytes;
+      while (pos + 16 <= encEnd) {
+        const stripe = Math.min(cryptBytes, (encEnd - pos) & ~15);
+        if (stripe <= 0) break;
+        const nextIv = out.slice(pos + stripe - 16, pos + stripe);
+        const view = out.subarray(pos, pos + stripe);
+        dec.decryptBlocks(chainIv, view, view, stripe);
+        chainIv = nextIv;
+        pos += stripe + skipBytes;
+      }
+    }
+  }
+  return out;
+}
+
+function extractFrma(buf: Uint8Array, sinf: Box, fallbackCodec: string): string {
   let codec = "";
   eachBox(buf, sinf.dataStart, sinf.end, (b) => {
     if (b.type === "frma" && b.end - b.dataStart >= 4) {
       codec = td.decode(buf.subarray(b.dataStart, b.dataStart + 4));
     }
   });
-  return codec || "alac";
+  return codec || fallbackCodec;
 }
 
 function transformChildren(buf: Uint8Array, start: number, end: number): Uint8Array {
@@ -33,14 +291,15 @@ function transformChildren(buf: Uint8Array, start: number, end: number): Uint8Ar
   return concat(...parts);
 }
 
-function transformAudioEntry(buf: Uint8Array, b: Box): Uint8Array {
-  const childStart = b.start + 36;
-  let codec = "alac";
+function transformEncryptedSampleEntry(buf: Uint8Array, b: Box): Uint8Array {
+  const childStart = sampleEntryChildStart(buf, b.type, b.dataStart, b.end);
+  const fallbackCodec = SAMPLE_ENTRY_FALLBACK_ALIAS[b.type] ?? "alac";
+  let codec = fallbackCodec;
   const children: Uint8Array[] = [];
   if (childStart < b.end) {
     eachBox(buf, childStart, b.end, (ch) => {
       if (ch.type === "sinf") {
-        codec = extractFrma(buf, ch);
+        codec = extractFrma(buf, ch, fallbackCodec);
         return;
       }
       if (REMOVE_EVERYWHERE.has(ch.type)) return;
@@ -62,7 +321,11 @@ function transformStsd(buf: Uint8Array, b: Box): Uint8Array {
   const parts: Uint8Array[] = [prefix];
   const entry = entries[0];
   if (entry) {
-    parts.push(entry.type === "enca" ? transformAudioEntry(buf, entry) : buf.slice(entry.start, entry.end));
+    parts.push(
+      ENCRYPTED_SAMPLE_ENTRIES.has(entry.type)
+        ? transformEncryptedSampleEntry(buf, entry)
+        : buf.slice(entry.start, entry.end),
+    );
   }
   return writeBox("stsd", concat(...parts));
 }
@@ -129,6 +392,8 @@ export interface FragmentKeyset {
   byDescIndex: Map<number, KeyIV>;
   fallback: KeyIV;
   defaultDescIndex?: number;
+  /** Optional parsed tenc entries from raw init segment (required for video 1:9 pattern / subsample CBCS). */
+  tencByDescIndex?: Map<number, TencInfo>;
 }
 
 export interface DecryptedSample {
@@ -164,6 +429,7 @@ interface ParsedTraf {
   sampleSizes: number[];
   sampleDurations: number[];
   sampleCtos: number[];
+  sencBox?: Box;
 }
 
 function parseTfhd(buf: Uint8Array, b: Box): { descIndex: number; defaultDuration: number; defaultSize: number } {
@@ -299,13 +565,18 @@ export function decryptFragmentDetailed(
         let defaultDur = opts.trexDefaultDuration ?? 0;
         let defaultSz = opts.trexDefaultSize ?? 0;
         let tfdtVal = 0n;
+        let sencBox: Box | undefined;
         const sizes: number[] = [];
         const durations: number[] = [];
         const ctos: number[] = [];
         const trafParts: Uint8Array[] = [];
 
         eachBox(fragment, child.dataStart, child.end, (tb) => {
-          if (tb.type === "senc" || tb.type === "saiz" || tb.type === "saio") return;
+          if (tb.type === "senc") {
+            sencBox = tb;
+            return;
+          }
+          if (tb.type === "saiz" || tb.type === "saio") return;
           if (tb.type === "tfhd") {
             const x = parseTfhd(fragment, tb);
             descIndex = x.descIndex;
@@ -330,6 +601,7 @@ export function decryptFragmentDetailed(
           sampleSizes: sizes,
           sampleDurations: durations,
           sampleCtos: ctos,
+          sencBox,
         });
         if (emitBytes) moofChildren.push(writeBox("traf", concat(...trafParts)));
       });
@@ -373,7 +645,15 @@ export function decryptFragmentDetailed(
       for (const traf of pendingTrafList) {
         const effectiveDesc = traf.descIndex || keys.defaultDescIndex || 1;
         const km = keys.byDescIndex.get(effectiveDesc) ?? keys.fallback;
+        const tenc = keys.tencByDescIndex?.get(effectiveDesc) ?? keys.tencByDescIndex?.values().next().value;
+        const ivSize = tenc ? tenc.ivSize : 16;
+        const defaultIv = km.iv.byteLength > 0 ? km.iv : tenc?.constantIv && tenc.constantIv.byteLength > 0 ? tenc.constantIv : new Uint8Array(16);
+        const cryptBlocks = tenc?.cryptByteBlock ?? 0;
+        const skipBlocks = tenc?.skipByteBlock ?? 0;
+        const sencEntries = traf.sencBox ? parseSenc(fragment, traf.sencBox, ivSize) : [];
         const dec = decryptorFor(km);
+        const needsSubsamplePath = sencEntries.length > 0 || cryptBlocks > 0 || skipBlocks > 0;
+
         for (let i = 0; i < traf.sampleSizes.length; i++) {
           const sz = traf.sampleSizes[i]!;
           const dur = traf.sampleDurations[i] ?? traf.defaultSampleDuration;
@@ -381,10 +661,25 @@ export function decryptFragmentDetailed(
           if (pos + sz > payload.length) {
             throw new Error(`mp4: sample overruns mdat (${pos}+${sz}>${payload.length})`);
           }
-          const aligned = sz & ~15;
-          if (aligned > 0) {
-            const sub = payload.subarray(pos, pos + aligned);
-            dec.decryptBlocks(km.iv, sub, sub, aligned);
+          if (needsSubsamplePath) {
+            const se = sencEntries[i];
+            const sampleIv = se && se.iv.byteLength > 0 ? se.iv : defaultIv;
+            const subs = se?.subsamples ?? [];
+            const decrypted = decryptSubsamples(
+              payload.subarray(pos, pos + sz),
+              sampleIv,
+              dec,
+              subs,
+              cryptBlocks,
+              skipBlocks,
+            );
+            payload.set(decrypted, pos);
+          } else {
+            const aligned = sz & ~15;
+            if (aligned > 0) {
+              const sub = payload.subarray(pos, pos + aligned);
+              dec.decryptBlocks(defaultIv, sub, sub, aligned);
+            }
           }
           if (extractSamples) {
             samples.push({

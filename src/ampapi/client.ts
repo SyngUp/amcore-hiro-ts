@@ -3,10 +3,10 @@
 
 import { sha256 } from "../crypto/sha256.js";
 import { RequestGate, type RequestPriority } from "../net/gate.js";
-import { assertAllowedCredentialURL, header, type HttpClient } from "../net/http.js";
+import { assertAllowedCredentialURL, fetchDirectWithFallback, header, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import { fromB64, fromUtf8, toHex, utf8 } from "../util/bytes.js";
 import { CoreError } from "../util/errors.js";
-import type { AppleMusicUrlType } from "./url.js";
+import { formatArtworkUrl, storefrontCountryCode, type AppleMusicUrlType } from "./url.js";
 
 export const DEFAULT_API_BASE = "https://amp-api.music.apple.com";
 export const DEFAULT_WEB_PLAYER_BASE = "https://music.apple.com";
@@ -80,6 +80,8 @@ export interface CatalogSong {
   hiResLossless: boolean;
   audioTraits: string[];
   url?: string;
+  /** Resource kind ("songs" or "music-videos"). */
+  kind?: "songs" | "music-videos";
 }
 
 export interface CatalogCollection {
@@ -273,7 +275,88 @@ export function normalizeSong(raw: unknown): CatalogSong | null {
     hiResLossless: traits.includes("hi-res-lossless"),
     audioTraits: traits,
     url: asStr(attrs.url) || undefined,
+    kind: asStr(obj.type) === "music-videos" ? "music-videos" : "songs",
   };
+}
+
+/** Bounded in-memory LRU cache for cover artwork bytes with max/original fallback (Hiro 697784e). */
+export class ArtworkCache {
+  private readonly maxEntries: number;
+  private readonly cache = new Map<string, { data: Uint8Array; mime: string }>();
+
+  constructor(maxEntries = 128) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get size(): number {
+    return this.cache.size;
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+
+  async fetch(
+    template: string,
+    opts: {
+      http: HttpClient;
+      directHttp?: HttpClient;
+      size?: number | "max";
+      variant?: "" | "max" | "original";
+      fallbackSize?: number;
+      signal?: AbortSignal;
+      onTrace?: (entry: RouteTraceEntry) => void;
+    },
+  ): Promise<{ data: Uint8Array; mime: string } | undefined> {
+    if (!template.trim()) return undefined;
+    const primaryUrl = formatArtworkUrl(template, { size: opts.size ?? 5000, variant: opts.variant });
+    const cacheKey = primaryUrl;
+    const existing = this.cache.get(cacheKey);
+    if (existing) {
+      // refresh LRU position
+      this.cache.delete(cacheKey);
+      this.cache.set(cacheKey, existing);
+      return existing;
+    }
+
+    const candidates: string[] = [];
+    if (primaryUrl) candidates.push(primaryUrl);
+    const fbUrl = formatArtworkUrl(template, { size: opts.fallbackSize ?? 1200 });
+    if (fbUrl && !candidates.includes(fbUrl)) candidates.push(fbUrl);
+
+    for (const url of candidates) {
+      try {
+        const resp = await fetchDirectWithFallback({
+          label: "cover.jpg",
+          url,
+          directHttp: opts.directHttp,
+          fallbackHttp: opts.http,
+          fallbackHeaders: { Accept: "image/*" },
+          signal: opts.signal,
+          onTrace: opts.onTrace,
+        });
+        if (resp.body.byteLength === 0) continue;
+        const rawMime = header(resp, "content-type").split(";")[0]?.trim().toLowerCase() ?? "";
+        const isPng =
+          resp.body.byteLength >= 4 &&
+          resp.body[0] === 0x89 &&
+          resp.body[1] === 0x50 &&
+          resp.body[2] === 0x4e &&
+          resp.body[3] === 0x47;
+        const mime = rawMime || (isPng ? "image/png" : "image/jpeg");
+        const entry = { data: resp.body, mime };
+        this.cache.set(cacheKey, entry);
+        if (this.cache.size > this.maxEntries) {
+          const oldest = this.cache.keys().next().value;
+          if (oldest !== undefined) this.cache.delete(oldest);
+        }
+        return entry;
+      } catch {
+        // try next fallback size
+      }
+    }
+    return undefined;
+  }
 }
 
 export class AmpApiClient {
@@ -348,6 +431,10 @@ export class AmpApiClient {
     const maxUntil = Date.now() + this.tokenTtlMs;
     const untilMs = exp ? Math.min(exp - 300_000, maxUntil) : maxUntil;
     return { token, untilMs };
+  }
+
+  async refreshDeveloperToken(signal?: AbortSignal): Promise<string> {
+    return this.getDeveloperToken(true, signal);
   }
 
   async getDeveloperToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {
@@ -649,6 +736,253 @@ export class AmpApiClient {
       artworkUrl: art.url,
       artworkColors: art.colors,
     };
+  }
+
+  async getMusicVideo(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogSong> {
+    const sf = storefrontCountryCode(storefront);
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(sf)}/music-videos/${encodeURIComponent(id)}`,
+      query: { l: this.language, include: "albums,artists" },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const mv = normalizeSong(doc.data?.[0]);
+    if (!mv) throw new CoreError("unavailable", "ampapi.getMusicVideo", `music video ${id} not found`);
+    return { ...mv, kind: "music-videos" };
+  }
+
+  /** Resolves songs matching an ISRC code via `/v1/catalog/{sf}/songs?filter[isrc]=...` (Hiro a46e638). */
+  async getSongByIsrc(
+    storefront: string,
+    isrc: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogCollection> {
+    const sf = storefrontCountryCode(storefront);
+    const code = isrc.trim().toUpperCase();
+    const doc = await this.requestJson<{ data?: unknown[] }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(sf)}/songs`,
+      query: {
+        "filter[isrc]": code,
+        l: this.language,
+        include: "albums,artists",
+        extend: "extendedAssetUrls",
+      },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const seen = new Set<string>();
+    const tracks: CatalogSong[] = [];
+    for (const item of doc.data ?? []) {
+      const s = normalizeSong(item);
+      if (s && !seen.has(s.id)) {
+        seen.add(s.id);
+        tracks.push(s);
+      }
+    }
+    if (tracks.length === 0) {
+      throw new CoreError("unavailable", "ampapi.getSongByIsrc", `no catalog result for ISRC ${code}`);
+    }
+    return {
+      id: code,
+      type: "isrc",
+      name: `ISRC ${code}`,
+      genreNames: [],
+      appleDigitalMaster: false,
+      trackCount: tracks.length,
+      audioTraits: [],
+      isSingle: false,
+      tracks,
+    };
+  }
+
+  /** Fetches all catalog tracks for an artist via paginated `/artists/{id}/songs` (Hiro a46e638). */
+  async getArtistCollection(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; maxPages?: number; signal?: AbortSignal },
+  ): Promise<CatalogCollection> {
+    const sf = storefrontCountryCode(storefront);
+    const maxPages = Math.max(1, opts?.maxPages ?? 50);
+    const artist = await this.getArtist(sf, id, opts);
+    const seen = new Set<string>();
+    const tracks: CatalogSong[] = [];
+    let nextPath: string | undefined = `/v1/catalog/${encodeURIComponent(sf)}/artists/${encodeURIComponent(id)}/songs`;
+    let query: Record<string, string | undefined> | undefined = {
+      l: this.language,
+      limit: "100",
+      include: "albums,artists",
+    };
+
+    for (let page = 0; page < maxPages && nextPath; page++) {
+      const doc: { data?: unknown[]; next?: string } = await this.requestJson<{ data?: unknown[]; next?: string }>({
+        pathOrUrl: nextPath,
+        query,
+        mediaUserToken: opts?.mediaUserToken,
+        signal: opts?.signal,
+      });
+      for (const item of doc.data ?? []) {
+        const s = normalizeSong(item);
+        if (s && !seen.has(s.id)) {
+          seen.add(s.id);
+          tracks.push(s);
+        }
+      }
+      nextPath = doc.next?.trim() || undefined;
+      query = undefined;
+    }
+
+    if (tracks.length === 0) {
+      throw new CoreError("unavailable", "ampapi.getArtistCollection", `artist ${id} returned no songs`);
+    }
+    return {
+      id: artist.id,
+      type: "artist",
+      name: artist.name,
+      artist: artist.name,
+      artistId: artist.id,
+      artworkUrl: artist.artworkUrl,
+      artworkColors: artist.artworkColors,
+      genreNames: artist.genreNames,
+      appleDigitalMaster: false,
+      url: artist.url,
+      trackCount: tracks.length,
+      audioTraits: [],
+      isSingle: false,
+      tracks,
+    };
+  }
+
+  /** Public unauthenticated iTunes Lookup API fallback for album track listing (Hiro 4a0a053). */
+  async getItunesLookupAlbum(
+    albumId: string,
+    storefront = "us",
+    signal?: AbortSignal,
+  ): Promise<CatalogCollection> {
+    const sf = storefrontCountryCode(storefront);
+    const url = `https://itunes.apple.com/lookup?id=${encodeURIComponent(albumId)}&entity=song&country=${encodeURIComponent(sf)}`;
+    const resp = await this.http.do({
+      method: "GET",
+      url,
+      headers: { Accept: "application/json" },
+      signal,
+    });
+    if (resp.status !== 200) {
+      throw new CoreError("unavailable", "ampapi.itunesLookup", `iTunes lookup HTTP ${resp.status}`);
+    }
+    const doc = JSON.parse(fromUtf8(resp.body)) as { results?: Array<Record<string, unknown>> };
+    const results = Array.isArray(doc.results) ? doc.results : [];
+    const collectionRow = results.find((r) => r.wrapperType === "collection");
+    const tracks: CatalogSong[] = [];
+    for (const r of results) {
+      if (r.wrapperType !== "track" || !r.trackId) continue;
+      const art = asStr(r.artworkUrl100) || asStr(r.artworkUrl60) || undefined;
+      tracks.push({
+        id: String(r.trackId),
+        name: asStr(r.trackName),
+        artistName: asStr(r.artistName),
+        albumName: asStr(r.collectionName),
+        genreNames: asStr(r.primaryGenreName) ? [asStr(r.primaryGenreName)] : [],
+        releaseDate: asStr(r.releaseDate) ? asStr(r.releaseDate).slice(0, 10) : undefined,
+        trackNumber: asNum(r.trackNumber),
+        trackCount: asNum(r.trackCount),
+        discNumber: asNum(r.discNumber),
+        discCount: asNum(r.discCount),
+        durationInMillis: asNum(r.trackTimeMillis),
+        contentRating: asStr(r.trackExplicitness) === "explicit" ? "explicit" : asStr(r.trackExplicitness) === "cleaned" ? "clean" : undefined,
+        hasLyrics: false,
+        appleDigitalMaster: false,
+        artworkUrl: art,
+        albumId: r.collectionId ? String(r.collectionId) : albumId,
+        albumArtist: asStr(collectionRow?.artistName) || asStr(r.artistName) || undefined,
+        artistId: r.artistId ? String(r.artistId) : undefined,
+        copyright: asStr(collectionRow?.copyright) || undefined,
+        hiResLossless: false,
+        audioTraits: [],
+        url: asStr(r.trackViewUrl) || undefined,
+        kind: asStr(r.kind) === "music-video" ? "music-videos" : "songs",
+      });
+    }
+    if (tracks.length === 0) {
+      throw new CoreError("unavailable", "ampapi.itunesLookup", `iTunes lookup returned no tracks for album ${albumId}`);
+    }
+    return {
+      id: albumId,
+      type: "album",
+      name: asStr(collectionRow?.collectionName) || tracks[0]!.albumName,
+      artist: asStr(collectionRow?.artistName) || tracks[0]!.artistName,
+      artworkUrl: asStr(collectionRow?.artworkUrl100) || tracks[0]!.artworkUrl,
+      releaseDate: asStr(collectionRow?.releaseDate) ? asStr(collectionRow?.releaseDate).slice(0, 10) : undefined,
+      genreNames: asStr(collectionRow?.primaryGenreName) ? [asStr(collectionRow?.primaryGenreName)] : [],
+      appleDigitalMaster: false,
+      trackCount: asNum(collectionRow?.trackCount) ?? tracks.length,
+      audioTraits: [],
+      isSingle: false,
+      tracks,
+    };
+  }
+
+  /** Fetches album tracks via AMP catalog API, falling back to public iTunes Lookup on failure. */
+  async getAlbumWithFallback(
+    storefront: string,
+    id: string,
+    opts?: { mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<CatalogCollection> {
+    try {
+      return await this.getAlbum(storefrontCountryCode(storefront), id, opts);
+    } catch (ampErr) {
+      try {
+        return await this.getItunesLookupAlbum(id, storefront, opts?.signal);
+      } catch {
+        throw ampErr;
+      }
+    }
+  }
+
+  /** Fetches queued tracks for a dynamic tracks-based radio station (`/v1/me/stations/next-tracks/{id}`). */
+  async getStationNextTracks(
+    stationId: string,
+    mediaUserToken: string,
+    opts?: { limit?: number; signal?: AbortSignal },
+  ): Promise<CatalogSong[]> {
+    const limit = Math.max(1, Math.min(100, Math.trunc(opts?.limit ?? 10)));
+    const collected: CatalogSong[] = [];
+    const seen = new Set<string>();
+    let emptyRounds = 0;
+
+    while (collected.length < limit) {
+      const batch = Math.min(10, limit - collected.length);
+      const doc = await this.requestJson<{ data?: unknown[] }>({
+        method: "POST",
+        pathOrUrl: `/v1/me/stations/next-tracks/${encodeURIComponent(stationId)}`,
+        query: { limit: String(batch) },
+        mediaUserToken,
+        signal: opts?.signal,
+      });
+      let added = 0;
+      for (const item of doc.data ?? []) {
+        const s = normalizeSong(item);
+        if (s && !seen.has(s.id)) {
+          seen.add(s.id);
+          collected.push(s);
+          added++;
+          if (collected.length >= limit) break;
+        }
+      }
+      if (added === 0) {
+        emptyRounds++;
+        if (emptyRounds >= 2) break;
+      } else {
+        emptyRounds = 0;
+      }
+    }
+    if (collected.length === 0) {
+      throw new CoreError("unavailable", "ampapi.getStationNextTracks", `station ${stationId} returned no playable tracks`);
+    }
+    return collected;
   }
 
   async getStation(

@@ -3,11 +3,20 @@
 // interactive Apple ID + 2FA login, single-flight KeyStore, Leases, Live Radio, and Device Slots.
 
 import { provisionAndLogin, type LoginOptions } from "./account/login.js";
+import type { SubscriptionStatus } from "./account/session-status.js";
 import type { DeviceSlotList } from "./account/slots.js";
+import type { CatalogSong } from "./ampapi/client.js";
 import { Client, type DispatchResult } from "./client.js";
 import { sha256 } from "./crypto/sha256.js";
+import type { SpcTllvOptions } from "./fairplay/primitives.js";
 import { KeyStore, type FairPlayKey } from "./keystore.js";
-import type { LeaseState } from "./lease.js";
+import {
+  DEFAULT_LEASE_RENEW_BUFFER_MS,
+  isLeaseExpired,
+  leaseNeedsRenew,
+  stopLease as releaseLocalLease,
+  type LeaseState,
+} from "./lease.js";
 import type { HttpClient, RouteTraceEntry } from "./net/http.js";
 import type { RadioAsset, RadioStationInfo } from "./radio.js";
 import { MemoryStateStore } from "./store/memory.js";
@@ -61,6 +70,8 @@ export class Manager {
   readonly keys: KeyStore;
 
   private readonly accounts = new Map<string, ManagedAccount>();
+  private readonly leases = new Map<string, LeaseState>();
+  private readonly leaseFlights = new Map<string, Promise<LeaseState>>();
   private defaultAccountId = "";
 
   private constructor(opts: ManagerOptions) {
@@ -216,9 +227,16 @@ export class Manager {
     const direct = this.accounts.get(sel);
     if (direct) return direct;
     const low = sel.toLowerCase();
+    // Prefer defaultAccount when picking by region (amcore-hiro-go ee8b11d).
+    const defAcc = this.defaultAccountId ? this.accounts.get(this.defaultAccountId) : undefined;
+    if (defAcc && defAcc.record.region?.toLowerCase() === low) {
+      return defAcc;
+    }
     for (const acc of this.accounts.values()) {
       if (acc.record.username?.toLowerCase() === low) return acc;
       if (String(acc.record.session.dsid) === sel) return acc;
+    }
+    for (const acc of this.accounts.values()) {
       if (acc.record.region?.toLowerCase() === low) return acc;
     }
     return undefined;
@@ -255,6 +273,7 @@ export class Manager {
     opts?: {
       selector?: string;
       certUrl?: string;
+      tllvOptions?: SpcTllvOptions;
       forceRefresh?: boolean;
       signal?: AbortSignal;
       onTrace?: (entry: RouteTraceEntry) => void;
@@ -273,6 +292,20 @@ export class Manager {
     return this.client(opts?.selector).mediaUserToken(opts?.forceRefresh, opts?.signal);
   }
 
+  checkSubscriptionStatus(
+    selector = "",
+    opts?: { allowOnline?: boolean; signal?: AbortSignal },
+  ): Promise<SubscriptionStatus> {
+    return this.client(selector).checkSubscriptionStatus(opts);
+  }
+
+  checkSession(
+    selector = "",
+    signal?: AbortSignal,
+  ): Promise<{ valid: boolean; subscription: SubscriptionStatus; reason?: string }> {
+    return this.client(selector).checkSession(signal);
+  }
+
   startLease(selector = "", signal?: AbortSignal): Promise<LeaseState> {
     return this.client(selector).startLease(signal);
   }
@@ -285,6 +318,52 @@ export class Manager {
     return this.client(selector).downloadLease(adamId, signal);
   }
 
+  /**
+   * Single-flight subscription playback lease manager (aligned with amcore-hiro-go 28086d1):
+   * returns the active cached lease if valid, or starts/renews it once across concurrent callers.
+   */
+  async ensurePlaybackLease(
+    selector = "",
+    opts?: { adamId?: string; renewBufferMs?: number; signal?: AbortSignal },
+  ): Promise<LeaseState> {
+    const acc = this.resolveAccount(selector);
+    const id = acc.record.id;
+    const now = Date.now();
+    const bufferMs = opts?.renewBufferMs ?? DEFAULT_LEASE_RENEW_BUFFER_MS;
+    const existing = this.leases.get(id);
+    if (existing && !isLeaseExpired(existing, now) && !leaseNeedsRenew(existing, now, bufferMs)) {
+      return existing;
+    }
+    const inFlight = this.leaseFlights.get(id);
+    if (inFlight) return inFlight;
+
+    const flight = (async () => {
+      try {
+        const fresh =
+          existing && existing.active && !isLeaseExpired(existing, Date.now())
+            ? await acc.client.renewLease(existing, opts?.adamId, opts?.signal)
+            : await acc.client.startLease(opts?.signal);
+        this.leases.set(id, fresh);
+        return fresh;
+      } finally {
+        this.leaseFlights.delete(id);
+      }
+    })();
+    this.leaseFlights.set(id, flight);
+    return flight;
+  }
+
+  /** Releases local cached lease state for an account (0 HTTP calls). */
+  stopLease(selector = ""): void {
+    const acc = this.findAccount(selector);
+    if (!acc) return;
+    const existing = this.leases.get(acc.record.id);
+    if (existing) {
+      releaseLocalLease(existing);
+      this.leases.delete(acc.record.id);
+    }
+  }
+
   radioStation(
     stationId: string,
     opts?: { selector?: string; storefront?: string; signal?: AbortSignal },
@@ -292,17 +371,39 @@ export class Manager {
     return this.client(opts?.selector).radioStation(stationId, opts?.storefront, opts?.signal);
   }
 
+  radioStationNextTracks(
+    stationId: string,
+    opts?: { selector?: string; limit?: number; signal?: AbortSignal },
+  ): Promise<CatalogSong[]> {
+    return this.client(opts?.selector).radioStationNextTracks(stationId, {
+      limit: opts?.limit,
+      signal: opts?.signal,
+    });
+  }
+
   radioPlayAsset(
     playParams: Record<string, unknown>,
-    opts?: { selector?: string; signal?: AbortSignal },
+    opts?: { selector?: string; allowedKeyServers?: readonly string[]; signal?: AbortSignal },
   ): Promise<RadioAsset> {
-    return this.client(opts?.selector).radioPlayAsset(playParams, opts?.signal);
+    return this.client(opts?.selector).radioPlayAsset(playParams, {
+      allowedKeyServers: opts?.allowedKeyServers,
+      signal: opts?.signal,
+    });
   }
 
   radioKey(
     keyUri: string,
     certUrlOrDer: string | Uint8Array,
-    opts?: { selector?: string; keyServerUrl?: string; event?: string; forceRefresh?: boolean; signal?: AbortSignal },
+    opts?: {
+      selector?: string;
+      keyServerUrl?: string;
+      event?: string;
+      stationId?: string;
+      queryParameters?: Record<string, unknown>;
+      allowedKeyServers?: readonly string[];
+      forceRefresh?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<FairPlayKey> {
     const acc = this.resolveAccount(opts?.selector);
     return this.keys.getOrFetch(

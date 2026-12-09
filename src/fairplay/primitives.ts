@@ -178,9 +178,40 @@ export const Tag = {
   SessionKeyR1Integrity: 0xB349D4809E910687n,
   SessionKeyR1: 0x3D1A10B8BFFAC2ECn,
   R2: 0x71B5595AC1521133n,
+  SupportedKeyFormats: 0x8D8E84FA5CC35EB7n,
 } as const;
-const semanticTags = Object.values(Tag);
-const semanticSet = new Set(semanticTags.map(String));
+const baseSemanticTags: readonly bigint[] = [
+  Tag.SecurityLevelReport,
+  Tag.AntiReplaySeed,
+  Tag.AssetID,
+  Tag.TransactionID,
+  Tag.ProtocolVersionUsed,
+  Tag.ProtocolVersionsSupported,
+  Tag.ExtClientVersion,
+  Tag.ExtDeviceAuthBlock,
+  Tag.ReturnRequest,
+  Tag.StreamingIndicator,
+  Tag.ExtBuildCapability,
+  Tag.MediaPlaybackState,
+  Tag.ExtSessionNonce,
+  Tag.OfflineSync,
+  Tag.ClientCapabilities,
+  Tag.DeviceInfo,
+  Tag.SessionKeyR1Integrity,
+  Tag.SessionKeyR1,
+  Tag.R2,
+];
+const semanticSet = new Set(Object.values(Tag).map(String));
+
+export interface SpcTllvOptions {
+  protocolVersionUsed?: number;
+  protocolVersionsSupported?: number[];
+  capabilities?: bigint;
+  securityLevel?: bigint;
+  deviceType?: bigint;
+  streamingIndicator?: bigint;
+  supportedKeyFormats?: bigint[];
+}
 const align16Min = (n: number) => n === 0 ? 16 : (n + 15) & ~15;
 
 function packTLLV(tag: bigint, value: Uint8Array, rand: RandomSource, total = align16Min(value.length)): Uint8Array {
@@ -251,8 +282,18 @@ function randomTag(rand: RandomSource, used: Set<string>): bigint {
   }
 }
 
-export function buildTLLVStream(keyURI: string, adamID: bigint, rand: RandomSource, r2: Uint8Array, skr1: Uint8Array, r1Integrity: Uint8Array, certSHA1: Uint8Array, nowSec = Math.floor(Date.now() / 1000)): { stream: Uint8Array; antiReplaySeed: Uint8Array } {
-  const used = new Set(semanticTags.map(String));
+export function buildTLLVStream(
+  keyURI: string,
+  adamID: bigint,
+  rand: RandomSource,
+  r2: Uint8Array,
+  skr1: Uint8Array,
+  r1Integrity: Uint8Array,
+  certSHA1: Uint8Array,
+  nowSec = Math.floor(Date.now() / 1000),
+  tllvOptions?: SpcTllvOptions,
+): { stream: Uint8Array; antiReplaySeed: Uint8Array } {
+  const used = new Set(Object.values(Tag).map(String));
   // Five realistic padding decoys before ReturnRequest; these exact tags are echoed in ReturnRequest.
   const decoys: bigint[] = [];
   const gapBlocks: Uint8Array[] = [];
@@ -273,32 +314,56 @@ export function buildTLLVStream(keyURI: string, adamID: bigint, rand: RandomSour
   putU32be(mediaPlayback, 4, 0xF4DEE5A2);
   putU64be(mediaPlayback, 8, movieID);
   const offlineSync = concat(u32b(0), rand(36));
+
+  const secLevelBuf = constSecurityLevelReport();
+  if (tllvOptions?.securityLevel !== undefined) {
+    putU64be(secLevelBuf, 8, tllvOptions.securityLevel);
+  }
+  const protoUsed = u32b(tllvOptions?.protocolVersionUsed ?? 1);
+  const protoSupported =
+    tllvOptions?.protocolVersionsSupported && tllvOptions.protocolVersionsSupported.length > 0
+      ? concat(...tllvOptions.protocolVersionsSupported.map(u32b))
+      : u32b(1);
+  const streamingInd =
+    tllvOptions?.streamingIndicator !== undefined ? u64b(tllvOptions.streamingIndicator) : rand(8);
+  const clientCaps =
+    tllvOptions?.capabilities !== undefined
+      ? concat(u64b(0), u64b(tllvOptions.capabilities))
+      : constClientCapabilities();
+  const devInfo =
+    tllvOptions?.deviceType !== undefined
+      ? concat(u64b(0x61F568A4799CEF9Bn), u64b(tllvOptions.deviceType))
+      : constDeviceInfo();
+
   const values = new Map<bigint, Uint8Array>([
-    [Tag.SecurityLevelReport, constSecurityLevelReport()],
+    [Tag.SecurityLevelReport, secLevelBuf],
     [Tag.AntiReplaySeed, antiReplay],
     [Tag.AssetID, utf8(keyURI)],
     [Tag.TransactionID, rand(8)],
-    [Tag.ProtocolVersionUsed, u32b(1)],
-    [Tag.ProtocolVersionsSupported, u32b(1)],
+    [Tag.ProtocolVersionUsed, protoUsed],
+    [Tag.ProtocolVersionsSupported, protoSupported],
     [Tag.ExtClientVersion, constExtClientVersion()],
     [Tag.ExtDeviceAuthBlock, extAuthBlock],
     [Tag.ReturnRequest, concat(...rrValParts)],
-    [Tag.StreamingIndicator, rand(8)],
+    [Tag.StreamingIndicator, streamingInd],
     [Tag.ExtBuildCapability, constExtBuildCapability()],
     [Tag.MediaPlaybackState, mediaPlayback],
     [Tag.ExtSessionNonce, rand(8)],
     [Tag.OfflineSync, offlineSync],
-    [Tag.ClientCapabilities, constClientCapabilities()],
-    [Tag.DeviceInfo, constDeviceInfo()],
+    [Tag.ClientCapabilities, clientCaps],
+    [Tag.DeviceInfo, devInfo],
     [Tag.SessionKeyR1Integrity, r1Integrity],
     [Tag.SessionKeyR1, skr1],
     [Tag.R2, r2],
   ]);
   const out: Uint8Array[] = [];
-  semanticTags.forEach((tag, idx) => {
+  baseSemanticTags.forEach((tag, idx) => {
     if (idx === 8) out.push(...gapBlocks);
     out.push(packTLLV(tag, values.get(tag)!, rand));
   });
+  if (tllvOptions?.supportedKeyFormats && tllvOptions.supportedKeyFormats.length > 0) {
+    out.push(packTLLV(Tag.SupportedKeyFormats, concat(...tllvOptions.supportedKeyFormats.map(u64b)), rand));
+  }
   const stream = concat(...out);
   if (stream.length % 16) throw new Error("internal TLLV alignment error");
   return { stream, antiReplaySeed: antiReplay };
