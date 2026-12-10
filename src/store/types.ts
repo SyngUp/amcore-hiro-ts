@@ -22,6 +22,7 @@ export interface DeviceProfileFile {
   local_user_hash?: string;
   routing_info?: string;
   platform_name?: string;
+  user_agent?: string;
   state: AdiStateJSON;
 }
 

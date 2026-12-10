@@ -43,6 +43,9 @@ const SAP_PROFILE_CERT_LEN = 256;
 const SAP_MIN_BLOB = 448;
 const SAP_MAX_BLOB = 464;
 
+/** Best-effort registration probe sent by Android clients before SAP cert fetch (Hiro 9bc4b00). */
+export const XP_REGISTER_URL = "https://xp.mzstatic.com/register";
+
 export interface SAPEntropy {
   initial: Uint8Array; // 104B
   profile: Uint8Array; // 33B
@@ -649,6 +652,17 @@ export async function openSAPSession(
   const certURL = typeof bag["sign-sap-setup-cert"] === "string" ? bag["sign-sap-setup-cert"] : "";
   const setupURL = typeof bag["sign-sap-setup"] === "string" ? bag["sign-sap-setup"] : "";
   if (!certURL || !setupURL) throw new Error("auth: bag missing SAP setup endpoints");
+
+  try {
+    await http.do({
+      method: "GET",
+      url: XP_REGISTER_URL,
+      headers: { "User-Agent": commonHeaders["User-Agent"] ?? "" },
+      signal,
+    });
+  } catch {
+    // best-effort Android registration probe
+  }
 
   const certResp = await http.do({ method: "GET", url: certURL, headers: commonHeaders, signal });
   if (certResp.status !== 200) throw new Error(`auth: SAP cert HTTP ${certResp.status}`);

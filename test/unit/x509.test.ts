@@ -64,13 +64,18 @@ describe("x509 root bundle and hostname matching", () => {
     }
   });
 
-  it("scopes Apple GSA hosts, redirects, TLS error annotations, and Node HTTPS agents", () => {
+  it("scopes Apple GSA/GSD hosts, redirects, TLS error annotations, and Node HTTPS agents", () => {
     expect(isAppleGsaHost("gsa.apple.com")).toBe(true);
     expect(isAppleGsaHost("GSA.APPLE.COM.")).toBe(true);
     expect(isAppleGsaHost("gsas.apple.com")).toBe(true);
+    expect(isAppleGsaHost("gsd.apple.com")).toBe(true);
+    expect(isAppleGsaHost("GSD.APPLE.COM.")).toBe(true);
     expect(isAppleGsaHost("sub.gsa.apple.com")).toBe(true);
+    expect(isAppleGsaHost("p01.gsd.apple.com")).toBe(true);
     expect(isAppleGsaHost("notgsa.apple.com")).toBe(false);
+    expect(isAppleGsaHost("notgsd.apple.com")).toBe(false);
     expect(isAppleGsaHost("gsa.apple.com.evil.com")).toBe(false);
+    expect(isAppleGsaHost("gsd.apple.com.evil.com")).toBe(false);
     expect(isAppleGsaHost("init.itunes.apple.com")).toBe(false);
 
     expect(isAppleHost("apple.com")).toBe(true);
@@ -78,7 +83,9 @@ describe("x509 root bundle and hostname matching", () => {
     expect(isAppleHost("evilapple.com")).toBe(false);
 
     expect(assertGsaRedirectTarget("https://gsas.apple.com/grandslam/GsService2").hostname).toBe("gsas.apple.com");
+    expect(assertGsaRedirectTarget("https://gsd.apple.com/grandslam/MidService/startMachineProvisioning").hostname).toBe("gsd.apple.com");
     expect(() => assertGsaRedirectTarget("http://gsa.apple.com/grandslam/GsService2")).toThrow(/refusing GSA redirect/);
+    expect(() => assertGsaRedirectTarget("http://gsd.apple.com/grandslam/MidService/startMachineProvisioning")).toThrow(/refusing GSA redirect/);
     expect(() => assertGsaRedirectTarget("https://play.itunes.apple.com/x")).toThrow(/refusing GSA redirect/);
     expect(() => assertGsaRedirectTarget("https://evil.example.com/x")).toThrow(/refusing GSA redirect/);
 
@@ -90,7 +97,9 @@ describe("x509 root bundle and hostname matching", () => {
     expect(annotateGsaTlsError(otherErr)).toBe(otherErr);
 
     const gsaAgent = selectNodeHttpsAgent("gsa.apple.com");
+    const gsdAgent = selectNodeHttpsAgent("gsd.apple.com");
     const publicAgent = selectNodeHttpsAgent("play.itunes.apple.com");
+    expect(gsaAgent).toBe(gsdAgent);
     expect(gsaAgent).not.toBe(publicAgent);
     expect(Array.isArray(gsaAgent.options.ca)).toBe(true);
     expect(gsaAgent.options.ca).toContain(APPLE_ROOT_CA_PEM);

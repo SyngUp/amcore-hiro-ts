@@ -10,7 +10,14 @@ import {
   type AMPTokens,
 } from "./account/amp-token.js";
 import { AuthoritativeClock } from "./account/clock.js";
-import { DEFAULT_AGENT, DEFAULT_STOREFRONT, STORE_BAG_URL, decodePlistOrJSON } from "./account/provisioning.js";
+import {
+  DEFAULT_STOREFRONT,
+  STORE_BAG_URL,
+  bagRequestUrl,
+  decodePlistOrJSON,
+  deviceProfileUserAgent,
+  storefrontRegion,
+} from "./account/provisioning.js";
 import { openSAPSession, type SAPSession } from "./account/sap.js";
 import {
   ACCOUNT_FLAGS_ENDPOINT,
@@ -251,14 +258,15 @@ export class Client {
   }
 
   get userAgent(): string {
-    return this.session.userAgent || DEFAULT_AGENT;
+    return this.session.userAgent || deviceProfileUserAgent(this.device);
   }
 
   baseHeaders(): Record<string, string> {
     const now = this.clock.nowSeconds();
+    const { locale } = storefrontRegion(this.storefront);
     return {
       "User-Agent": this.userAgent,
-      "Accept-Language": "en-US",
+      "Accept-Language": locale.replace("_", "-"),
       "X-Apple-Store-Front": this.storefront,
       "X-Apple-AMD-M": machineIDHeaderFromState(this.device.state),
       "X-Apple-AMD": otpHeaderFromState(this.device.state, now),
@@ -267,17 +275,19 @@ export class Client {
 
   async loadBag(signal?: AbortSignal): Promise<PlistDict> {
     if (this.bag) return this.bag;
+    const targetUrl = bagRequestUrl(STORE_BAG_URL, this.storefront);
+    const { locale } = storefrontRegion(this.storefront);
     const resp = await this.http.do({
       method: "GET",
-      url: STORE_BAG_URL,
+      url: targetUrl,
       headers: {
         "User-Agent": this.userAgent,
         "X-Apple-Store-Front": this.storefront,
-        "Accept-Language": "en-US",
+        "Accept-Language": locale.replace("_", "-"),
       },
       signal,
     });
-    this.clock.updateFromResponse(STORE_BAG_URL, resp.headers);
+    this.clock.updateFromResponse(targetUrl, resp.headers);
     if (resp.status !== 200) throw new Error(`amcore: load bag HTTP ${resp.status}`);
     let doc = decodePlistOrJSON(resp.body);
     const ub = asDict(doc.urlBag);

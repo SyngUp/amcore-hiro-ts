@@ -92,12 +92,19 @@ export const APPLE_ROOT_CAS_PEM: readonly string[] = [
 ];
 
 /**
- * Reports whether `host` is an Apple Grand Slam Authentication (GSA) endpoint
- * served under Apple's private Root CA (gsa.apple.com, gsas.apple.com, or *.gsa.apple.com).
+ * Reports whether `host` is an Apple Grand Slam Authentication (GSA/GSD) endpoint
+ * served under Apple's private Root CAs (gsa.apple.com, gsas.apple.com,
+ * gsd.apple.com, *.gsa.apple.com, or *.gsd.apple.com).
  */
 export function isAppleGsaHost(host: string): boolean {
   const h = host.trim().toLowerCase().replace(/\.$/, "");
-  return h === "gsa.apple.com" || h === "gsas.apple.com" || h.endsWith(".gsa.apple.com");
+  return (
+    h === "gsa.apple.com" ||
+    h === "gsas.apple.com" ||
+    h === "gsd.apple.com" ||
+    h.endsWith(".gsa.apple.com") ||
+    h.endsWith(".gsd.apple.com")
+  );
 }
 
 /**

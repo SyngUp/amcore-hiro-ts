@@ -1,17 +1,27 @@
 // Pure-TS port of amcore-hiro-go/account/store.go (CookieJar, Bag, SAP, Store Login & 2FA).
-import { identityFromUsername } from "../fairplay/identity.js";
-import { header, headerValues, type HttpClient } from "../net/http.js";
+import {
+  androidIDFromUsername,
+  androidUserAgent,
+  buildIdentity,
+  guidF2,
+  identityFromUsername,
+} from "../fairplay/identity.js";
+import { header, headerValues, type HttpClient, type HttpResponse } from "../net/http.js";
 import { plistEncode, type PlistDict } from "../util/plist.js";
 import type { DeviceProfileFile, SessionCookie, StoreSessionFile } from "../store/types.js";
-import { utf8 } from "../util/bytes.js";
+import { fromB64, utf8 } from "../util/bytes.js";
 import { machineIDHeaderFromState, otpHeaderFromState } from "./adi.js";
 import { AuthoritativeClock } from "./clock.js";
 import {
   DEFAULT_AGENT,
   DEFAULT_STOREFRONT,
   STORE_BAG_URL,
+  bagRequestUrl,
   decodePlistOrJSON,
+  deviceProfileUserAgent,
   provisionStore,
+  provisionStoreFromChallenge,
+  storefrontRegion,
 } from "./provisioning.js";
 import { openSAPSession, type SAPSession } from "./sap.js";
 import {
@@ -20,6 +30,15 @@ import {
   sanitizeSubscriptionStatus,
   serviceErrorHint,
 } from "./session-status.js";
+
+export const AMD_DATA_HEADER = "x-apple-amd-data";
+export const AMD_ACTION_HEADER = "x-apple-amd-action";
+
+export type LoginProvisioner = (
+  spim: Uint8Array,
+  result: PlistDict,
+  response: HttpResponse,
+) => Promise<DeviceProfileFile> | DeviceProfileFile;
 
 export class TwoFactorRequiredError extends Error {
   constructor(message = "需要 6 位 Apple ID 双重认证验证码 (-22947)") {
@@ -157,32 +176,79 @@ function storefrontFromBag(bag: PlistDict): string {
   return id + stringField(bag, "storefront-header-suffix");
 }
 
+function isSpChallenge(result: PlistDict, resp: HttpResponse): boolean {
+  const msg = stringField(result, "customerMessage");
+  if (msg.startsWith("AMD-Action::SP")) return true;
+  return header(resp, AMD_ACTION_HEADER).trim().toUpperCase() === "SP";
+}
+
+export interface StoreAuthClientOptions {
+  clock?: AuthoritativeClock;
+  guid?: string;
+  userAgent?: string;
+  storefront?: string;
+  provisioner?: LoginProvisioner;
+}
+
 export class StoreAuthClient {
   private bag: PlistDict | null = null;
   private sap: SAPSession | null = null;
   private storefront: string;
-  private readonly userAgent = DEFAULT_AGENT;
+  private userAgent: string;
+  private guid: string;
   readonly clock: AuthoritativeClock;
 
   private readonly http: HttpClient;
-  private readonly device: DeviceProfileFile;
+  private device: DeviceProfileFile | null;
+  provisioner?: LoginProvisioner;
 
-  constructor(http: HttpClient, device: DeviceProfileFile, clock = new AuthoritativeClock()) {
+  constructor(
+    http: HttpClient,
+    device: DeviceProfileFile | null,
+    clockOrOpts: AuthoritativeClock | StoreAuthClientOptions = new AuthoritativeClock(),
+  ) {
+    const opts: StoreAuthClientOptions =
+      clockOrOpts instanceof AuthoritativeClock ? { clock: clockOrOpts } : clockOrOpts;
     this.http = http;
     this.device = device;
-    this.clock = clock;
-    this.storefront = device.storefront || "143441";
+    this.clock = opts.clock ?? new AuthoritativeClock();
+    this.storefront = opts.storefront || device?.storefront || "143441";
+    this.guid = opts.guid || device?.guid || device?.store_guid || "";
+    this.userAgent = opts.userAgent || (device ? deviceProfileUserAgent(device) : DEFAULT_AGENT);
+    this.provisioner = opts.provisioner;
+  }
+
+  get activeDevice(): DeviceProfileFile | null {
+    return this.device;
+  }
+
+  get activeUserAgent(): string {
+    return this.userAgent;
+  }
+
+  /** Rebinds AMD proofs, GUID, and User-Agent from a freshly provisioned DeviceProfileFile. */
+  adoptDevice(device: DeviceProfileFile): void {
+    this.device = device;
+    if (device.guid) this.guid = device.guid;
+    const ua = deviceProfileUserAgent(device);
+    if (ua) this.userAgent = ua;
+  }
+
+  bagRequestUrl(): string {
+    const sf = this.device?.storefront || this.storefront;
+    return bagRequestUrl(STORE_BAG_URL, sf);
   }
 
   async loadBag(signal?: AbortSignal): Promise<PlistDict> {
     if (this.bag) return this.bag;
+    const targetUrl = this.bagRequestUrl();
     const resp = await this.http.do({
       method: "GET",
-      url: STORE_BAG_URL,
+      url: targetUrl,
       headers: { "User-Agent": this.userAgent },
       signal,
     });
-    this.clock.updateFromResponse(STORE_BAG_URL, resp.headers);
+    this.clock.updateFromResponse(targetUrl, resp.headers);
     if (resp.status !== 200) throw new Error(`auth: load bag HTTP ${resp.status}`);
     let doc = decodePlistOrJSON(resp.body);
     const ub = asDict(doc.urlBag);
@@ -194,24 +260,29 @@ export class StoreAuthClient {
   }
 
   baseHeaders(): Record<string, string> {
-    const now = this.clock.nowSeconds();
-    return {
+    const { locale } = storefrontRegion(this.storefront);
+    const hdrs: Record<string, string> = {
       "User-Agent": this.userAgent,
       "Content-Type": "application/x-apple-plist",
-      "Accept-Language": "en-US",
+      "Accept-Language": locale.replace("_", "-"),
       "X-Apple-Store-Front": this.storefront,
-      "X-Apple-AMD-M": machineIDHeaderFromState(this.device.state),
-      "X-Apple-AMD": otpHeaderFromState(this.device.state, now),
     };
+    if (this.device) {
+      const now = this.clock.nowSeconds();
+      hdrs["X-Apple-AMD-M"] = machineIDHeaderFromState(this.device.state);
+      hdrs["X-Apple-AMD"] = otpHeaderFromState(this.device.state, now);
+    }
+    return hdrs;
   }
 
   async ensureSAP(signal?: AbortSignal): Promise<SAPSession> {
     if (this.sap && this.sap.ready()) return this.sap;
     const bag = await this.loadBag(signal);
+    const { locale } = storefrontRegion(this.storefront);
     const common = {
       "User-Agent": this.userAgent,
       "Content-Type": "application/x-apple-plist",
-      "Accept-Language": "en-US",
+      "Accept-Language": locale.replace("_", "-"),
     };
     const sap = await openSAPSession(this.http, bag, common, signal);
     this.sap = sap;
@@ -238,15 +309,16 @@ export class StoreAuthClient {
 
     opts?.onStage?.("建立 FairPlay SAP 签名会话");
     const sap = await this.ensureSAP(opts?.signal);
-    const guid = this.device.guid || this.device.store_guid;
-    if (!guid) throw new Error("auth: device missing guid");
 
     const jar = new CookieJar();
     let code = (opts?.twoFactorCode ?? "").replace(/\s+/g, "");
     let retried = false;
     let redirects = 0;
+    let provisioned = false;
 
     for (;;) {
+      const guid = this.device?.guid || this.device?.store_guid || this.guid;
+      if (!guid) throw new Error("auth: device missing guid");
       const attempt = code || retried ? "2" : "1";
       opts?.onStage?.(code ? "提交二次验证码" : "验证 Apple ID 登录");
       const body = utf8(
@@ -290,6 +362,21 @@ export class StoreAuthClient {
       }
 
       const res = decodePlistOrJSON(resp.body);
+      if (!provisioned && this.provisioner && isSpChallenge(res, resp)) {
+        let blob = header(resp, AMD_DATA_HEADER).trim();
+        if (!blob) {
+          throw new Error("auth: AMD provisioning challenge carried no amd-data header");
+        }
+        const rem = blob.length % 4;
+        if (rem !== 0) blob += "=".repeat(4 - rem);
+        const spimBytes = fromB64(blob);
+        opts?.onStage?.("响应 AMD-Action::SP 挑战完成设备置备");
+        const newDevice = await this.provisioner(spimBytes, res, resp);
+        this.adoptDevice(newDevice);
+        provisioned = true;
+        continue;
+      }
+
       const action = asDict(res.action);
       const actionKind = stringField(action, "kind");
       const mAllowed = res["m-allowed"] === true;
@@ -313,7 +400,7 @@ export class StoreAuthClient {
           cookies: jar.all(),
           userAgent: this.userAgent,
           guid,
-          machine_id: machineIDHeaderFromState(this.device.state),
+          machine_id: this.device ? machineIDHeaderFromState(this.device.state) : "",
         };
         const subStatus = sanitizeSubscriptionStatus(res.subscriptionStatus);
         if (subStatus) sessionOut.subscriptionStatus = subStatus;
@@ -358,6 +445,8 @@ export class StoreAuthClient {
 
 export interface LoginOptions {
   existingDevice?: DeviceProfileFile | null;
+  /** Optional explicit GSA/GSD pre-provisioning before login instead of first-boot SP bootstrap. */
+  preProvision?: boolean;
   twoFactorCode?: string;
   onTwoFactorRequired?: () => Promise<string>;
   onDeviceReady?: (device: DeviceProfileFile) => void;
@@ -372,16 +461,61 @@ export async function provisionAndLogin(
   opts?: LoginOptions,
 ): Promise<{ device: DeviceProfileFile; session: StoreSessionFile }> {
   const cleanEmail = email.trim();
-  const id = identityFromUsername(cleanEmail);
+  const expectedAid = androidIDFromUsername(cleanEmail);
+  const existing = opts?.existingDevice ?? null;
 
-  let device = opts?.existingDevice ?? null;
-  if (!device || device.guid !== id.guid || !device.state?.secondary) {
-    opts?.onStage?.("创建确定性设备凭证 (Provisioning)");
+  // Preserve an existing device's F2 segment (including legacy all-zero F2)
+  // across re-provisioning or login-time SP challenges (Hiro 37e8a30).
+  let id = identityFromUsername(cleanEmail);
+  if (existing?.android_id) {
+    const existingF2 = guidF2(existing.guid);
+    if (existing.android_id === expectedAid) {
+      id = identityFromUsername(cleanEmail, existingF2);
+    } else {
+      id = buildIdentity(existing.android_id, existingF2);
+    }
+  }
+
+  let device: DeviceProfileFile | null =
+    existing && existing.state?.secondary && (existing.guid === id.guid || existing.android_id === id.androidId)
+      ? existing
+      : null;
+
+  if (!device && opts?.preProvision) {
+    opts?.onStage?.("创建确定性设备凭证 (GSA/GSD Provisioning)");
     device = await provisionStore(http, id, DEFAULT_STOREFRONT, opts?.signal);
     opts?.onDeviceReady?.(device);
   }
 
-  const authClient = new StoreAuthClient(http, device);
+  const authClient = new StoreAuthClient(http, device, {
+    guid: device?.guid || id.guid,
+    userAgent: device ? deviceProfileUserAgent(device) : androidUserAgent(id.androidId),
+    storefront: device?.storefront || DEFAULT_STOREFRONT,
+  });
+
+  // Attach AMD-Action::SP challenge provisioner for both first-boot bootstrap
+  // (default path for new accounts, Hiro 9bc4b00) and existing-profile re-provisioning.
+  authClient.provisioner = async (spim) => {
+    let finishUrl: string | undefined;
+    try {
+      const bag = await authClient.loadBag(opts?.signal);
+      if (typeof bag["amd-finish-provisioning"] === "string") {
+        finishUrl = bag["amd-finish-provisioning"];
+      }
+    } catch {
+      // provisionStoreFromChallenge will fetch bag if finishUrl is absent
+    }
+    const provisioned = await provisionStoreFromChallenge(http, id, spim, {
+      storefront: device?.storefront || DEFAULT_STOREFRONT,
+      finishUrl,
+      userAgent: authClient.activeUserAgent,
+      signal: opts?.signal,
+    });
+    device = provisioned;
+    opts?.onDeviceReady?.(provisioned);
+    return provisioned;
+  };
+
   const session = await authClient.login(cleanEmail, password, {
     twoFactorCode: opts?.twoFactorCode,
     onTwoFactorRequired: opts?.onTwoFactorRequired,
@@ -389,9 +523,23 @@ export async function provisionAndLogin(
     signal: opts?.signal,
   });
 
+  if (authClient.activeDevice) {
+    device = authClient.activeDevice;
+  }
+  if (!device) {
+    // Fallback to explicit GSA/GSD provisioning only if Apple confirmed login
+    // without issuing an AMD-Action::SP challenge.
+    opts?.onStage?.("补齐设备凭证 (GSA/GSD Provisioning)");
+    device = await provisionStore(http, id, session.storefront || DEFAULT_STOREFRONT, opts?.signal);
+    opts?.onDeviceReady?.(device);
+  }
+
   // Sync resolved storefront back to device profile so exported device.json matches the account region.
-  if (session.storefront) {
+  if (session.storefront && device.storefront !== session.storefront) {
     device = { ...device, storefront: session.storefront };
+  }
+  if (!session.machine_id && device.state?.profile_data) {
+    session.machine_id = machineIDHeaderFromState(device.state);
   }
   return { device, session };
 }

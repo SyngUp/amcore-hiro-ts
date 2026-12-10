@@ -1,6 +1,8 @@
 // Pure-TS port of amcore-hiro-go/account/provisioning.go and profile.go (ProvisionStore).
 import { aesEcbDecrypt, aesEcbEncrypt, SBOX, sha1, sha256 } from "../crypto/index.js";
 import {
+  androidClientInfo,
+  androidUserAgent,
   deviceIDFromAndroidID,
   hardwareHashFromAndroidID,
   storeGUIDFromAndroidID,
@@ -19,8 +21,86 @@ export const GSA_LOOKUP_URL = "https://gsa.apple.com/grandslam/GsService2/lookup
 export const STORE_BAG_URL = "https://init.itunes.apple.com/bag.xml?ix=6";
 export const DEFAULT_AGENT = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)";
 export const DEFAULT_STOREFRONT = "143441-1,29";
-const CONTROL_AGENT = "akd/1.0";
-const MAC_CLIENT_INFO = "<MacBookPro18,3> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+const ANDROID_CONTROL_UA = "AppleMusic/6.0";
+
+export const STOREFRONT_COUNTRY_CODES: Record<string, string> = {
+  "143441": "us", "143442": "fr", "143443": "de", "143444": "gb", "143445": "at",
+  "143446": "be", "143447": "fi", "143448": "gr", "143449": "ie", "143450": "it",
+  "143451": "lu", "143452": "nl", "143453": "pt", "143454": "es", "143455": "ca",
+  "143456": "se", "143457": "no", "143458": "dk", "143459": "ch", "143460": "au",
+  "143461": "nz", "143462": "jp", "143463": "hk", "143464": "sg", "143465": "cn",
+  "143466": "kr", "143467": "in", "143468": "mx", "143470": "tw", "143503": "br",
+};
+
+export const STOREFRONT_REGION: Record<string, { locale: string; timeZone: string }> = {
+  us: { locale: "en_US", timeZone: "America/New_York" },
+  gb: { locale: "en_GB", timeZone: "Europe/London" },
+  cn: { locale: "zh_CN", timeZone: "Asia/Shanghai" },
+  jp: { locale: "ja_JP", timeZone: "Asia/Tokyo" },
+  hk: { locale: "zh_HK", timeZone: "Asia/Hong_Kong" },
+  tw: { locale: "zh_TW", timeZone: "Asia/Taipei" },
+  kr: { locale: "ko_KR", timeZone: "Asia/Seoul" },
+  de: { locale: "de_DE", timeZone: "Europe/Berlin" },
+  fr: { locale: "fr_FR", timeZone: "Europe/Paris" },
+  au: { locale: "en_AU", timeZone: "Australia/Sydney" },
+  ca: { locale: "en_CA", timeZone: "America/Toronto" },
+  it: { locale: "it_IT", timeZone: "Europe/Rome" },
+  es: { locale: "es_ES", timeZone: "Europe/Madrid" },
+  nl: { locale: "nl_NL", timeZone: "Europe/Amsterdam" },
+  br: { locale: "pt_BR", timeZone: "America/Sao_Paulo" },
+  mx: { locale: "es_MX", timeZone: "America/Mexico_City" },
+  in: { locale: "en_IN", timeZone: "Asia/Kolkata" },
+  sg: { locale: "en_SG", timeZone: "Asia/Singapore" },
+  nz: { locale: "en_NZ", timeZone: "Pacific/Auckland" },
+  se: { locale: "sv_SE", timeZone: "Europe/Stockholm" },
+  no: { locale: "nb_NO", timeZone: "Europe/Oslo" },
+  dk: { locale: "da_DK", timeZone: "Europe/Copenhagen" },
+  fi: { locale: "fi_FI", timeZone: "Europe/Helsinki" },
+  at: { locale: "de_AT", timeZone: "Europe/Vienna" },
+  ch: { locale: "de_CH", timeZone: "Europe/Zurich" },
+  be: { locale: "nl_BE", timeZone: "Europe/Brussels" },
+  ie: { locale: "en_IE", timeZone: "Europe/Dublin" },
+  pt: { locale: "pt_PT", timeZone: "Europe/Lisbon" },
+  gr: { locale: "el_GR", timeZone: "Europe/Athens" },
+  lu: { locale: "fr_LU", timeZone: "Europe/Luxembourg" },
+};
+
+/** Reduces a numeric storefront header or two-letter code to a lowercase country code. */
+export function storefrontCountry(storefront?: string | null, fallback = "us"): string {
+  const raw = (storefront ?? "").trim();
+  if (!raw) return fallback;
+  if (/^[a-zA-Z]{2}$/.test(raw)) return raw.toLowerCase();
+  const head = raw.split("-")[0]!.split(",")[0]!.trim();
+  if (STOREFRONT_COUNTRY_CODES[head]) return STOREFRONT_COUNTRY_CODES[head]!;
+  if (/^[a-zA-Z]{2}$/.test(head)) return head.toLowerCase();
+  return fallback;
+}
+
+/** Returns the `{ locale, timeZone }` pair matching a storefront header (Hiro 17d59d3). */
+export function storefrontRegion(
+  storefront?: string | null,
+  fallback = "us",
+): { locale: string; timeZone: string } {
+  return STOREFRONT_REGION[storefrontCountry(storefront, fallback)] ?? STOREFRONT_REGION.us!;
+}
+
+/** Appends `format=json&locale=<locale>` to a Store bag URL if not already present (Hiro 17d59d3). */
+export function bagRequestUrl(baseUrl = STORE_BAG_URL, storefront?: string | null): string {
+  if (baseUrl.includes("format=json")) return baseUrl;
+  const { locale } = storefrontRegion(storefront);
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${sep}format=json&locale=${locale.replace("_", "-")}`;
+}
+
+/** Resolves a DeviceProfileFile's effective User-Agent (persisted `user_agent` or derived Android UA). */
+export function deviceProfileUserAgent(device?: DeviceProfileFile | null): string {
+  if (!device) return DEFAULT_AGENT;
+  if (device.user_agent?.trim()) return device.user_agent.trim();
+  if (!device.platform_name || device.platform_name === "store" || device.platform_name === "android") {
+    return androidUserAgent(device.android_id);
+  }
+  return DEFAULT_AGENT;
+}
 
 const PROV_STATE_SIZE = 384;
 const PROV_STORE_PKT_LEN = 260;
@@ -623,38 +703,120 @@ async function doGsaRequest(http: HttpClient, req: HttpRequest): Promise<HttpRes
   }
 }
 
+export interface ProvisionStoreOptions {
+  startUrl?: string;
+  startHeaders?: Record<string, string>;
+  nowMs?: number;
+}
+
+export interface ProvisionChallengeOptions {
+  storefront?: string;
+  finishUrl?: string;
+  userAgent?: string;
+  locale?: string;
+  nowMs?: number;
+  signal?: AbortSignal;
+}
+
+function validateAppleHttpsUrl(rawUrl: string, label: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`auth: unexpected ${label} URL ${JSON.stringify(rawUrl)}`);
+  }
+  if (parsed.protocol !== "https:" || !isAppleHost(parsed.hostname)) {
+    throw new Error(`auth: unexpected ${label} URL ${JSON.stringify(rawUrl)}`);
+  }
+  return parsed;
+}
+
+async function finishStoreSession(
+  http: HttpClient,
+  sess: StoreProvisioningSession,
+  params: {
+    finishURL: string;
+    adiHeaders: Record<string, string>;
+    storeGUID: string;
+    id: DeviceIdentity;
+    storefront: string;
+    deviceID: string;
+    localUserHash?: string;
+    userAgent: string;
+    signal?: AbortSignal;
+  },
+): Promise<DeviceProfileFile> {
+  const finishReq = utf8(
+    plistEncode({
+      clientData: toB64(sess.request()),
+      guid: params.storeGUID,
+    }),
+  );
+  const finishResp = await http.do({
+    method: "POST",
+    url: params.finishURL,
+    headers: params.adiHeaders,
+    body: finishReq,
+    signal: params.signal,
+  });
+  if (finishResp.status !== 200) {
+    throw new Error(`auth: finish provisioning failed (HTTP ${finishResp.status})`);
+  }
+  const finished = decodePlistOrJSON(finishResp.body);
+  const trustKey = extractBytesField(finished, "transportKey");
+  const settingInfo = extractBytesField(finished, "settingInfo");
+  const state = sess.finish(settingInfo, trustKey);
+
+  const out: DeviceProfileFile = {
+    android_id: params.id.androidId,
+    device_id: params.deviceID,
+    store_guid: params.storeGUID,
+    guid: params.id.guid,
+    storefront: params.storefront,
+    platform_name: "store",
+    user_agent: params.userAgent,
+    state,
+  };
+  if (params.localUserHash) out.local_user_hash = params.localUserHash;
+  return out;
+}
+
 /**
- * Performs live Apple Store ADI provisioning (Bag -> GSA lookup -> StartProvisioning -> EndProvisioning)
- * and returns a ready-to-use DeviceProfileFile compatible with amcore-hiro-go device.json.
+ * Performs live Apple Store ADI provisioning (Bag -> GSA/GSD lookup -> StartProvisioning -> EndProvisioning)
+ * using per-device Android headers and returns a ready-to-use DeviceProfileFile (Hiro 37e8a30).
  */
 export async function provisionStore(
   http: HttpClient,
   id: DeviceIdentity,
   storefront = DEFAULT_STOREFRONT,
   signal?: AbortSignal,
+  opts?: ProvisionStoreOptions,
 ): Promise<DeviceProfileFile> {
   const sf = storefront || DEFAULT_STOREFRONT;
   const hwHash = hardwareHashFromAndroidID(id.androidId);
   const storeGUID = id.storeGuid || storeGUIDFromAndroidID(id.androidId);
   const deviceID = id.deviceId || deviceIDFromAndroidID(id.androidId);
-  const now = new Date();
+  const now = new Date(opts?.nowMs ?? Date.now());
   const clientTime = now.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const storeAgent = androidUserAgent(id.androidId);
+  const { locale, timeZone } = storefrontRegion(sf);
+  const localUserHash = toHex(sha256(utf8(deviceID)));
 
   const adiHeaders: Record<string, string> = {
-    "User-Agent": DEFAULT_AGENT,
+    "User-Agent": storeAgent,
     "Content-Type": "application/x-apple-plist",
-    "Accept-Language": "en-US",
+    "Accept-Language": locale.replace("_", "-"),
   };
   const controlHeaders: Record<string, string> = {
-    "User-Agent": CONTROL_AGENT,
+    "User-Agent": ANDROID_CONTROL_UA,
     "Content-Type": "application/x-www-form-urlencoded",
     "X-Mme-Device-Id": deviceID,
-    "X-Apple-I-MD-LU": toB64(utf8(deviceID)),
-    "X-Apple-Client-App-Name": "akd",
+    "X-Apple-I-MD-LU": localUserHash,
+    "X-Apple-Client-App-Name": "Music",
     "X-Apple-I-Client-Time": clientTime,
-    "X-Apple-I-TimeZone": "UTC",
-    "X-Apple-Locale": "en_US",
-    "X-MMe-Client-Info": MAC_CLIENT_INFO,
+    "X-Apple-I-TimeZone": timeZone,
+    "X-Apple-Locale": locale,
+    "X-MMe-Client-Info": androidClientInfo(id.androidId),
   };
 
   // 1. Store Bag
@@ -670,42 +832,45 @@ export async function provisionStore(
   if (urlBag) bag = urlBag;
   const finishURL = typeof bag["amd-finish-provisioning"] === "string" ? bag["amd-finish-provisioning"] : "";
   if (!finishURL) throw new Error("auth: bag missing amd-finish-provisioning");
-  let parsedFinishURL: URL;
-  try {
-    parsedFinishURL = new URL(finishURL);
-  } catch {
-    throw new Error(`auth: unexpected amd-finish-provisioning URL ${JSON.stringify(finishURL)}`);
-  }
-  if (parsedFinishURL.protocol !== "https:" || !isAppleHost(parsedFinishURL.hostname)) {
-    throw new Error(`auth: unexpected amd-finish-provisioning URL ${JSON.stringify(finishURL)}`);
-  }
+  validateAppleHttpsUrl(finishURL, "amd-finish-provisioning");
 
-  // 2. GSA Lookup
-  let lookupResp;
-  try {
-    lookupResp = await doGsaRequest(http, {
-      method: "GET",
-      url: GSA_LOOKUP_URL,
-      headers: controlHeaders,
-      signal,
-    });
-  } catch (err) {
-    const annotated = annotateGsaTlsError(err);
-    throw new Error(`auth: GSA lookup: ${annotated.message}`, { cause: annotated });
+  // 2. GSA Lookup (unless caller supplied explicit startUrl)
+  let startURL = opts?.startUrl?.trim() ?? "";
+  if (!startURL) {
+    let lookupResp;
+    try {
+      lookupResp = await doGsaRequest(http, {
+        method: "GET",
+        url: GSA_LOOKUP_URL,
+        headers: controlHeaders,
+        signal,
+      });
+    } catch (err) {
+      const annotated = annotateGsaTlsError(err);
+      throw new Error(`auth: GSA lookup: ${annotated.message}`, { cause: annotated });
+    }
+    if (lookupResp.status !== 200) throw new Error(`auth: GSA lookup failed (HTTP ${lookupResp.status})`);
+    const lookup = decodePlistOrJSON(lookupResp.body);
+    const urls = asDict(lookup.urls);
+    startURL = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
+    if (!startURL) throw new Error("auth: GSA lookup missing midStartProvisioning");
   }
-  if (lookupResp.status !== 200) throw new Error(`auth: GSA lookup failed (HTTP ${lookupResp.status})`);
-  const lookup = decodePlistOrJSON(lookupResp.body);
-  const urls = asDict(lookup.urls);
-  const startURL = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
-  if (!startURL) throw new Error("auth: GSA lookup missing midStartProvisioning");
-  let parsedStartURL: URL;
-  try {
-    parsedStartURL = new URL(startURL);
-  } catch {
-    throw new Error(`auth: unexpected midStartProvisioning URL ${JSON.stringify(startURL)}`);
+  const parsedStartURL = validateAppleHttpsUrl(startURL, "midStartProvisioning");
+
+  if (opts?.startHeaders) {
+    for (const [k, v] of Object.entries(opts.startHeaders)) {
+      for (const existing of Object.keys(controlHeaders)) {
+        if (existing.toLowerCase() === k.toLowerCase()) delete controlHeaders[existing];
+      }
+      controlHeaders[k] = v;
+    }
   }
-  if (parsedStartURL.protocol !== "https:" || !isAppleHost(parsedStartURL.hostname)) {
-    throw new Error(`auth: unexpected midStartProvisioning URL ${JSON.stringify(startURL)}`);
+  let effectiveLU = localUserHash;
+  for (const [k, v] of Object.entries(controlHeaders)) {
+    if (k.toLowerCase() === "x-apple-i-md-lu") {
+      effectiveLU = v;
+      break;
+    }
   }
 
   // 3. StartProvisioning
@@ -755,33 +920,92 @@ export async function provisionStore(
   );
 
   // 4. FinishProvisioning
-  const finishReq = utf8(
-    plistEncode({
-      clientData: toB64(sess.request()),
-      guid: storeGUID,
-    }),
-  );
-  const finishResp = await http.do({
-    method: "POST",
-    url: finishURL,
-    headers: adiHeaders,
-    body: finishReq,
+  return finishStoreSession(http, sess, {
+    finishURL,
+    adiHeaders,
+    storeGUID,
+    id,
+    storefront: sf,
+    deviceID,
+    localUserHash: effectiveLU,
+    userAgent: storeAgent,
     signal,
   });
-  if (finishResp.status !== 200) {
-    throw new Error(`auth: finish provisioning failed (HTTP ${finishResp.status})`);
-  }
-  const finished = decodePlistOrJSON(finishResp.body);
-  const trustKey = extractBytesField(finished, "transportKey");
-  const settingInfo = extractBytesField(finished, "settingInfo");
-  const state = sess.finish(settingInfo, trustKey);
+}
 
-  return {
-    android_id: id.androidId,
-    device_id: deviceID,
-    store_guid: storeGUID,
-    guid: id.guid,
-    storefront: sf,
-    state,
+/**
+ * Provisions a Store DeviceProfile from an AMD-Action::SP challenge (`X-Apple-AMD-Data`
+ * SPIM) captured during native Android Store login (Hiro 9bc4b00). Uses Android ADI
+ * headers only (never GSA control headers).
+ */
+export async function provisionStoreFromChallenge(
+  http: HttpClient,
+  id: DeviceIdentity,
+  spim: Uint8Array | string,
+  opts?: ProvisionChallengeOptions,
+): Promise<DeviceProfileFile> {
+  const challenge =
+    spim instanceof Uint8Array
+      ? spim
+      : (() => {
+          let s = String(spim).trim();
+          const rem = s.length % 4;
+          if (rem !== 0) s += "=".repeat(4 - rem);
+          return fromB64(s);
+        })();
+  const sf = opts?.storefront || DEFAULT_STOREFRONT;
+  const hwHash = hardwareHashFromAndroidID(id.androidId);
+  const storeGUID = id.storeGuid || storeGUIDFromAndroidID(id.androidId);
+  const deviceID = id.deviceId || deviceIDFromAndroidID(id.androidId);
+  const now = new Date(opts?.nowMs ?? Date.now());
+  const agent = opts?.userAgent?.trim() || (id.androidId ? androidUserAgent(id.androidId) : DEFAULT_AGENT);
+  const language = (opts?.locale?.trim() || storefrontRegion(sf).locale).replace("_", "-");
+
+  const adiHeaders: Record<string, string> = {
+    "User-Agent": agent,
+    "Content-Type": "application/x-apple-plist",
+    "Accept-Language": language,
   };
+
+  let finishURL = opts?.finishUrl?.trim() ?? "";
+  if (!finishURL) {
+    const bagResp = await http.do({
+      method: "GET",
+      url: STORE_BAG_URL,
+      headers: adiHeaders,
+      signal: opts?.signal,
+    });
+    if (bagResp.status !== 200) throw new Error(`auth: bag request failed (HTTP ${bagResp.status})`);
+    let bag = decodePlistOrJSON(bagResp.body);
+    const urlBag = asDict(bag.urlBag);
+    if (urlBag) bag = urlBag;
+    finishURL = typeof bag["amd-finish-provisioning"] === "string" ? bag["amd-finish-provisioning"] : "";
+  }
+  if (!finishURL) throw new Error("auth: store provisioning endpoint is missing");
+  validateAppleHttpsUrl(finishURL, "amd-finish-provisioning");
+
+  const sess = new StoreProvisioningSession(
+    challenge,
+    randomBytes(64),
+    hwHash,
+    {
+      sessionRandom: randomBytes(32),
+      firstNonce: randomBytes(20),
+      secondNonce: randomBytes(20),
+      padding: randomBytes(12),
+    },
+    randomBytes(16),
+    Math.floor(now.getTime() / 1000),
+  );
+
+  return finishStoreSession(http, sess, {
+    finishURL,
+    adiHeaders,
+    storeGUID,
+    id,
+    storefront: sf,
+    deviceID,
+    userAgent: agent,
+    signal: opts?.signal,
+  });
 }

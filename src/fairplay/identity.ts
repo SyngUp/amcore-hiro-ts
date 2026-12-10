@@ -74,6 +74,68 @@ export function deviceIDFromAndroidID(androidID: string): string {
   return `${hx.slice(0, 8)}-${hx.slice(8, 12)}-${hx.slice(12, 16)}-${hx.slice(16, 20)}-${hx.slice(20, 32)}`;
 }
 
+/** Deterministic per-device 14-char lowercase hex F2 GUID segment from android_id (Hiro 37e8a30). */
+export function f2FromAndroidID(androidID: string): string {
+  if (!androidID) {
+    throw new Error("kotone: android_id must not be empty");
+  }
+  return toHex(sha1(utf8(`hiro:guid-f2:v1:${androidID}`))).slice(0, 14);
+}
+
+/** Extracts the 14-char F2 segment from a valid 111-character GUID, or undefined. */
+export function guidF2(guid?: string | null): string | undefined {
+  if (typeof guid !== "string" || guid.length !== 111) return undefined;
+  const parts = guid.split(".");
+  if (parts.length !== 6 || parts[1]?.length !== 14) return undefined;
+  return parts[1];
+}
+
+export interface AndroidDeviceModel {
+  model: string;
+  osVersion: string;
+  build: string;
+  dt: string;
+}
+
+/** Rotating table of real Android handsets aligned with Hiro's identity.ANDROID_DEVICE_MODELS. */
+export const ANDROID_DEVICE_MODELS: readonly AndroidDeviceModel[] = [
+  { model: "Pixel 7", osVersion: "13", build: "TQ3A.230805.001", dt: "65" },
+  { model: "Pixel 8", osVersion: "14", build: "UQ1A.240205.004", dt: "66" },
+  { model: "Pixel 8 Pro", osVersion: "14", build: "UQ1A.240205.004", dt: "67" },
+  { model: "SM-S918B", osVersion: "14", build: "UP1A.231005.007", dt: "67" },
+  { model: "SM-G991B", osVersion: "13", build: "TP1A.220624.014", dt: "66" },
+  { model: "22081212C", osVersion: "13", build: "TP1A.220624.014", dt: "65" },
+  { model: "V2134A", osVersion: "13", build: "TP1A.220624.014", dt: "64" },
+  { model: "SM-A536B", osVersion: "14", build: "UP1A.231005.007", dt: "66" },
+  { model: "moto g84 5G", osVersion: "14", build: "U1SMS34.102-13-6", dt: "65" },
+  { model: "CPH2451", osVersion: "13", build: "TP1A.220905.001", dt: "64" },
+];
+
+const ANDROID_UA_SALT = "hiro:ua-model:v1:";
+
+/** Deterministically selects an Android device model for `androidID` (exact SHA-1 modulo parity with Hiro/Go). */
+export function androidDeviceModel(androidID: string): AndroidDeviceModel {
+  const sum = sha1(utf8(ANDROID_UA_SALT + (androidID || "")));
+  let mod = 0;
+  const n = ANDROID_DEVICE_MODELS.length;
+  for (let i = 0; i < sum.length; i++) {
+    mod = (mod * 256 + sum[i]!) % n;
+  }
+  return ANDROID_DEVICE_MODELS[mod]!;
+}
+
+/** Builds the deterministic per-device AMS Store User-Agent for `androidID`. */
+export function androidUserAgent(androidID: string): string {
+  const m = androidDeviceModel(androidID);
+  return `Music/6.0 Android/${m.osVersion} model/${m.model} build/${m.build} (dt:${m.dt})`;
+}
+
+/** Builds the deterministic per-device AuthKit X-MMe-Client-Info string for `androidID`. */
+export function androidClientInfo(androidID: string): string {
+  const m = androidDeviceModel(androidID);
+  return `<${m.model}> <Android;${m.osVersion};${m.build}> <com.apple.AuthKit/1 (com.apple.android.music/6.0)>`;
+}
+
 /** Deterministic 20-byte SHA-1 hardware hash. */
 export function hardwareHashFromAndroidID(androidID: string): Uint8Array {
   if (!androidID) {
@@ -122,8 +184,14 @@ export function buildIdentity(androidID: string, f2 = DEFAULT_F2, origin = "deri
   };
 }
 
-/** Derives a full deterministic DeviceIdentity from an Apple ID username/email. */
-export function identityFromUsername(username: string): DeviceIdentity {
+/**
+ * Derives a full deterministic DeviceIdentity from an Apple ID username/email.
+ * When `f2` is omitted, derives a deterministic per-device non-zero 14-hex F2
+ * from `android_id` (aligned with Hiro 37e8a30); pass an explicit `f2` to
+ * preserve an existing device's F2 across re-provisioning.
+ */
+export function identityFromUsername(username: string, f2?: string): DeviceIdentity {
   const aid = androidIDFromUsername(username);
-  return buildIdentity(aid, DEFAULT_F2, "username");
+  const resolvedF2 = f2 === undefined ? f2FromAndroidID(aid) : f2;
+  return buildIdentity(aid, resolvedF2, "username");
 }

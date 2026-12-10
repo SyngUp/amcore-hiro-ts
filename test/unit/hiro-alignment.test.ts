@@ -1,15 +1,26 @@
 import { describe, expect, it } from "vitest";
 import {
+  AMD_ACTION_HEADER,
+  AMD_DATA_HEADER,
   AuthoritativeClock,
   StoreAuthClient,
+  XP_REGISTER_URL,
   evaluateSubscriptionStatus,
   formatDispatchFailure,
   isAmdClockRetryable,
   isClockAuthoritativeResponse,
+  openSAPSession,
   provisionStore,
   serviceErrorHint,
 } from "../../src/account/index.js";
-import { identityFromUsername } from "../../src/fairplay/identity.js";
+import {
+  androidClientInfo,
+  androidUserAgent,
+  buildIdentity,
+  identityFromUsername,
+} from "../../src/fairplay/identity.js";
+import { sha256 } from "../../src/crypto/sha256.js";
+import { toHex } from "../../src/util/bytes.js";
 import {
   AmpApiClient,
   ArtworkCache,
@@ -615,6 +626,154 @@ describe("Hiro feature alignment", () => {
       };
       await expect(provisionStore(gsaToGsaHttp, id)).rejects.toThrow(/GSA lookup failed \(HTTP 500\)/);
       expect(visited).toContain("https://gsas.apple.com/grandslam/lookup");
+    });
+
+    it("sends Android UA, storefront locale/bag JSON query, xp register probe, first-boot SP bootstrap, and Android provisioning headers", async () => {
+      // 1. StoreAuthClient bag JSON query, per-device UA, storefront Accept-Language, and first-boot AMD-Action::SP bootstrap
+      const firstBootId = identityFromUsername("firstboot@example.com");
+      const wantUA = androidUserAgent(firstBootId.androidId);
+      const wantSpim = utf8("SPIM-CHALLENGE-347");
+      let seenBagUrl = "";
+      let seenBagUa = "";
+      let authAttempt = 0;
+      let firstHeaders: Record<string, string> = {};
+      let secondHeaders: Record<string, string> = {};
+      let capturedSpim: Uint8Array | null = null;
+
+      const spHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            seenBagUrl = req.url;
+            seenBagUa = req.headers?.["User-Agent"] ?? "";
+            return makeResp(
+              200,
+              JSON.stringify({
+                urlBag: {
+                  authenticateAccount: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+                  "amd-finish-provisioning": "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+                  storeFrontId: "143462",
+                },
+              }),
+              {},
+              req.url,
+            );
+          }
+          authAttempt++;
+          if (authAttempt === 1) {
+            firstHeaders = { ...(req.headers ?? {}) };
+            return makeResp(
+              200,
+              plistEncode({ "m-allowed": false, customerMessage: "AMD-Action::SP" }),
+              { [AMD_DATA_HEADER]: toB64(wantSpim), [AMD_ACTION_HEADER]: "SP" },
+              req.url,
+            );
+          }
+          secondHeaders = { ...(req.headers ?? {}) };
+          return makeResp(
+            200,
+            plistEncode({
+              "m-allowed": true,
+              dsPersonId: "777888",
+              passwordToken: "pt-after-sp",
+            }),
+            { "x-set-apple-store-front": "143462-1,31" },
+            req.url,
+          );
+        },
+      };
+
+      const firstBootClient = new StoreAuthClient(spHttp, null, {
+        guid: firstBootId.guid,
+        userAgent: wantUA,
+        storefront: "143462-1,29",
+        provisioner: (spim) => {
+          capturedSpim = spim;
+          return {
+            ...makeFakeDevice(),
+            android_id: firstBootId.androidId,
+            guid: firstBootId.guid,
+            device_id: firstBootId.deviceId,
+            storefront: "143462-1,29",
+            user_agent: wantUA,
+          };
+        },
+      });
+      (firstBootClient as unknown as { sap: { ready: () => boolean; base64Sign: () => string } }).sap = {
+        ready: () => true,
+        base64Sign: () => "c2ln",
+      };
+
+      const sess = await firstBootClient.login("firstboot@example.com", "secret");
+      expect(seenBagUrl).toContain("format=json&locale=ja-JP");
+      expect(seenBagUa).toBe(wantUA);
+      expect(firstHeaders["X-Apple-AMD"]).toBeUndefined();
+      expect(firstHeaders["X-Apple-AMD-M"]).toBeUndefined();
+      expect(firstHeaders["Accept-Language"]).toBe("ja-JP");
+      expect(capturedSpim).toEqual(wantSpim);
+      expect(secondHeaders["X-Apple-AMD"]).toBeTruthy();
+      expect(secondHeaders["X-Apple-AMD-M"]).toBeTruthy();
+      expect(sess.dsid).toBe("777888");
+      expect(sess.userAgent).toBe(wantUA);
+      expect(sess.machine_id).toBeTruthy();
+
+      // 2. openSAPSession best-effort xp.mzstatic.com/register probe
+      const sapUrls: string[] = [];
+      const sapHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          sapUrls.push(req.url);
+          if (req.url === XP_REGISTER_URL) throw new Error("probe failure must be ignored");
+          throw new Error("stop at cert");
+        },
+      };
+      await expect(
+        openSAPSession(
+          sapHttp,
+          { "sign-sap-setup-cert": "https://buy.itunes.apple.com/cert", "sign-sap-setup": "https://buy.itunes.apple.com/sap" },
+          { "User-Agent": wantUA },
+        ),
+      ).rejects.toThrow(/stop at cert/);
+      expect(sapUrls).toEqual([XP_REGISTER_URL, "https://buy.itunes.apple.com/cert"]);
+
+      // 3. provisionStore Android control headers (gsd.apple.com + AppleMusic/6.0 + SHA-256 LU + storefront locale/tz)
+      const provId = buildIdentity("4b83c5e60a33f2d6");
+      const provUA = androidUserAgent(provId.androidId);
+      const provCI = androidClientInfo(provId.androidId);
+      const provLU = toHex(sha256(utf8(provId.deviceId)));
+      const provReqs: HttpRequest[] = [];
+      const provHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          provReqs.push(req);
+          if (req.url.includes("bag.xml")) {
+            return makeResp(
+              200,
+              plistEncode({ urlBag: { "amd-finish-provisioning": "https://auth.itunes.apple.com/finish" } }),
+              {},
+              req.url,
+            );
+          }
+          if (req.url.startsWith("https://gsa.apple.com/")) {
+            return makeResp(
+              200,
+              plistEncode({ urls: { midStartProvisioning: "https://gsd.apple.com/grandslam/MidService/startMachineProvisioning" } }),
+              {},
+              req.url,
+            );
+          }
+          return makeResp(418, "", {}, req.url);
+        },
+      };
+      await expect(provisionStore(provHttp, provId, "143465-2,29")).rejects.toThrow(/HTTP 418/);
+      expect(provReqs).toHaveLength(3);
+      expect(provReqs[0]!.headers?.["User-Agent"]).toBe(provUA);
+      expect(provReqs[0]!.headers?.["Accept-Language"]).toBe("zh-CN");
+      for (const ctrlReq of provReqs.slice(1)) {
+        expect(ctrlReq.headers?.["User-Agent"]).toBe("AppleMusic/6.0");
+        expect(ctrlReq.headers?.["X-Apple-Client-App-Name"]).toBe("Music");
+        expect(ctrlReq.headers?.["X-MMe-Client-Info"]).toBe(provCI);
+        expect(ctrlReq.headers?.["X-Apple-I-MD-LU"]).toBe(provLU);
+        expect(ctrlReq.headers?.["X-Apple-Locale"]).toBe("zh_CN");
+        expect(ctrlReq.headers?.["X-Apple-I-TimeZone"]).toBe("Asia/Shanghai");
+      }
     });
 
     it("retries Client.dispatch once on AMD-Action refusal and formats dispatch failures", async () => {

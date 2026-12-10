@@ -5,7 +5,13 @@ import { signSAPRequest } from "../../src/account/sap.js";
 import { sha256 } from "../../src/crypto/sha256.js";
 import { f1Digest20 } from "../../src/fairplay/guid-f1.generated.js";
 import {
+  DEFAULT_F2,
+  androidClientInfo,
+  androidDeviceModel,
+  androidUserAgent,
   buildGUID,
+  f2FromAndroidID,
+  guidF2,
   hardwareHashFromAndroidID,
   identityFromUsername,
   verifyGUID,
@@ -48,30 +54,55 @@ describe("Hiro identity, GUID f1, provisioning, SAP, and CookieJar parity (zero-
     }
   });
 
-  it("matches Go IdentityFromUsername vectors byte-for-byte", () => {
+  it("matches Go IdentityFromUsername vectors byte-for-byte with per-device F2 and legacy F2 preservation", () => {
     const vectors = [
       {
         user: "alice@example.com",
         aid: "0eb37c145f84e3a8",
-        guid: "76263e599f02ef886032754b434efcafebfd.00000000000000.00000000000000.633f87b7520755.00000000000000.00000000000000",
+        f1: "76263e599f02ef886032754b434efcafebfd",
+        f4: "633f87b7520755",
+        legacyGuid:
+          "76263e599f02ef886032754b434efcafebfd.00000000000000.00000000000000.633f87b7520755.00000000000000.00000000000000",
         devID: "10bf36e7-bc51-3d0b-53f4-6dc45a6bfaa1",
         hwHash: "688c67e6d108e620ce9bb6575b733815b8c919fb",
       },
       {
         user: "test-user",
         aid: "a8191118ede3d7a1",
-        guid: "cef574988d2d119376bae97c2e2bccf5367b.00000000000000.00000000000000.e6d7cc314d98a1.00000000000000.00000000000000",
+        f1: "cef574988d2d119376bae97c2e2bccf5367b",
+        f4: "e6d7cc314d98a1",
+        legacyGuid:
+          "cef574988d2d119376bae97c2e2bccf5367b.00000000000000.00000000000000.e6d7cc314d98a1.00000000000000.00000000000000",
         devID: "4ce9a6cd-163e-e465-ad3b-0ad749342c00",
         hwHash: "b304eb5100c4e5d69a82bed523c3dca78290b15f",
       },
     ];
+    const seenF2 = new Set<string>();
     for (const v of vectors) {
       const id = identityFromUsername(v.user);
+      const wantF2 = f2FromAndroidID(v.aid);
+      expect(wantF2).toHaveLength(14);
+      expect(wantF2).not.toBe(DEFAULT_F2);
+      seenF2.add(wantF2);
+      const wantGuid = `${v.f1}.${wantF2}.00000000000000.${v.f4}.00000000000000.00000000000000`;
       expect(id.androidId).toBe(v.aid);
-      expect(id.guid).toBe(v.guid);
+      expect(id.guid).toBe(wantGuid);
+      expect(guidF2(id.guid)).toBe(wantF2);
       expect(id.deviceId).toBe(v.devID);
       expect(toHex(hardwareHashFromAndroidID(id.androidId))).toBe(v.hwHash);
+
+      const legacy = identityFromUsername(v.user, DEFAULT_F2);
+      expect(legacy.guid).toBe(v.legacyGuid);
     }
+    expect(seenF2.size).toBe(vectors.length);
+
+    const m = androidDeviceModel("4b83c5e60a33f2d6");
+    expect(androidUserAgent("4b83c5e60a33f2d6")).toBe(
+      `Music/6.0 Android/${m.osVersion} model/${m.model} build/${m.build} (dt:${m.dt})`,
+    );
+    expect(androidClientInfo("4b83c5e60a33f2d6")).toBe(
+      `<${m.model}> <Android;${m.osVersion};${m.build}> <com.apple.AuthKit/1 (com.apple.android.music/6.0)>`,
+    );
   });
 
   it("matches Go ProvisioningHardwareDigest vector", () => {
