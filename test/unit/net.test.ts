@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { provisionStore } from "../../src/account/provisioning.js";
+import { identityFromUsername } from "../../src/fairplay/identity.js";
 import {
   RequestGate,
   assertAllowedCredentialURL,
@@ -10,6 +12,7 @@ import {
   type HttpResponse,
 } from "../../src/net/index.js";
 import { fromUtf8, utf8 } from "../../src/util/bytes.js";
+import { plistEncode } from "../../src/util/plist.js";
 
 function mockStream(chunks: Uint8Array[]): ByteStream & { written: Uint8Array[] } {
   let idx = 0;
@@ -132,5 +135,36 @@ describe("net layer: credential pinning, RequestGate, direct-first fallback, HTT
     expect(resp.status).toBe(200);
     expect(fromUtf8(resp.body)).toBe("hello world");
     expect(resp.headers.get("x-test")).toEqual(["a"]);
+  });
+
+  it("rejects non-Apple or non-HTTPS midStartProvisioning URLs and annotates GSA TLS failures", async () => {
+    const id = identityFromUsername("user@example.com");
+    const bagBody = utf8(plistEncode({ "amd-finish-provisioning": "https://play.itunes.apple.com/finish" }));
+    const badLookupBody = utf8(
+      plistEncode({ urls: { midStartProvisioning: "https://evil.example.com/start" } }),
+    );
+    const badHostClient: HttpClient = {
+      async do(req: HttpRequest): Promise<HttpResponse> {
+        if (req.url.includes("bag.xml")) {
+          return { status: 200, url: req.url, headers: new Map(), body: bagBody, via: "custom" };
+        }
+        return { status: 200, url: req.url, headers: new Map(), body: badLookupBody, via: "custom" };
+      },
+    };
+    await expect(provisionStore(badHostClient, id)).rejects.toThrow(/unexpected midStartProvisioning URL/);
+
+    const tlsFailClient: HttpClient = {
+      async do(req: HttpRequest): Promise<HttpResponse> {
+        if (req.url.includes("bag.xml")) {
+          return { status: 200, url: req.url, headers: new Map(), body: bagBody, via: "custom" };
+        }
+        throw Object.assign(new Error("unable to verify the first certificate"), {
+          code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        });
+      },
+    };
+    await expect(provisionStore(tlsFailClient, id)).rejects.toThrow(
+      /Apple GSA private root CA verification failed/,
+    );
   });
 });

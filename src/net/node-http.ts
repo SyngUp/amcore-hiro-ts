@@ -1,19 +1,29 @@
 // Node implementation of HttpClient (tests / CLI only, never bundled into the
-// browser build). Trusts the public WebPKI roots plus Apple Root CA so that
-// gsa.apple.com validates exactly like the epoxy-tls browser client.
+// browser build). Uses standard Node/WebPKI roots for normal endpoints and
+// scopes Apple's private Root CAs (G1/G2/G3) strictly to Apple GSA hosts.
 
 import https from "node:https";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { Readable } from "node:stream";
-import { APPLE_ROOT_CA_PEM } from "./root-cas.js";
+import { APPLE_ROOT_CAS_PEM, assertGsaRedirectTarget, isAppleGsaHost } from "./root-cas.js";
 import type { HttpRequest, HttpResponse, StreamingHttpClient, StreamingHttpResponse } from "./http.js";
 
-const agent = new https.Agent({
+const publicAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 8,
-  ca: [...tls.rootCertificates, APPLE_ROOT_CA_PEM],
 });
+
+const gsaAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 8,
+  ca: [...tls.rootCertificates, ...APPLE_ROOT_CAS_PEM],
+});
+
+/** Selects the TLS agent for `hostname` (Apple Root CAs scoped strictly to GSA hosts). */
+export function selectNodeHttpsAgent(hostname: string): https.Agent {
+  return isAppleGsaHost(hostname) ? gsaAgent : publicAgent;
+}
 
 function collectHeaders(raw: string[]): Map<string, string[]> {
   const out = new Map<string, string[]>();
@@ -48,6 +58,7 @@ export class NodeHttpClient implements StreamingHttpClient {
       if (body && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
         headers["Content-Length"] = String(body.length);
       }
+      const agent = selectNodeHttpsAgent(u.hostname);
       const r = https.request(
         { method: req.method, hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, headers, agent, signal: req.signal },
         resolve,
@@ -62,13 +73,16 @@ export class NodeHttpClient implements StreamingHttpClient {
   private async follow(req: HttpRequest): Promise<{ res: import("node:http").IncomingMessage; url: string }> {
     let url = req.url;
     let cur = req;
+    const startedOnGsa = isAppleGsaHost(new URL(req.url).hostname);
     for (let hops = 0; ; hops++) {
       const res = await this.raw(cur, url);
       const loc = res.headers.location;
       if (req.redirect !== "manual" && loc && [301, 302, 303, 307, 308].includes(res.statusCode ?? 0)) {
         res.resume();
         if (hops >= 5) throw new Error(`too many redirects: ${req.url}`);
-        url = new URL(loc, url).toString();
+        const nextUrl = new URL(loc, url).toString();
+        if (startedOnGsa) assertGsaRedirectTarget(nextUrl);
+        url = nextUrl;
         if (res.statusCode === 303 || ((res.statusCode === 301 || res.statusCode === 302) && cur.method === "POST")) {
           cur = { ...cur, method: "GET", body: undefined };
         }

@@ -11,6 +11,7 @@ import type {
   StreamingHttpClient,
   StreamingHttpResponse,
 } from "./http.js";
+import { assertGsaRedirectTarget, isAppleGsaHost } from "./root-cas.js";
 import { Tls13Stream } from "./tls13.js";
 import { WispClient, type ByteStream } from "./wisp.js";
 
@@ -406,7 +407,7 @@ export class PureTsWispHttpClient implements StreamingHttpClient {
     const tcp = await this.wisp.openTcp(hostname, port);
     try {
       const tls = await Tls13Stream.connect(tcp, hostname, {
-        includeAppleRootCA: this.includeAppleRootCA,
+        includeAppleRootCA: this.includeAppleRootCA && isAppleGsaHost(hostname),
       });
       return new BufferedByteStream(tls);
     } catch (err) {
@@ -452,6 +453,7 @@ export class PureTsWispHttpClient implements StreamingHttpClient {
 
     let currentUrl = req.url;
     let currentReq = req;
+    const startedOnGsa = isAppleGsaHost(new URL(req.url).hostname);
     for (let hop = 0; ; hop++) {
       const resp = await this.doSingleHop({ ...currentReq, url: currentUrl });
       const loc = resp.headers.get("location")?.[0];
@@ -461,7 +463,9 @@ export class PureTsWispHttpClient implements StreamingHttpClient {
         [301, 302, 303, 307, 308].includes(resp.status)
       ) {
         if (hop >= 5) throw new Error(`http11: too many redirects for ${req.url}`);
-        currentUrl = new URL(loc, currentUrl).toString();
+        const nextUrl = new URL(loc, currentUrl).toString();
+        if (startedOnGsa) assertGsaRedirectTarget(nextUrl);
+        currentUrl = nextUrl;
         if (
           resp.status === 303 ||
           ((resp.status === 301 || resp.status === 302) &&
@@ -479,6 +483,7 @@ export class PureTsWispHttpClient implements StreamingHttpClient {
     // Dedicated non-pooled TLS stream for long-lived streaming reads (segments / live radio fallback).
     let currentUrl = req.url;
     let currentReq = req;
+    const startedOnGsa = isAppleGsaHost(new URL(req.url).hostname);
     for (let hop = 0; ; hop++) {
       const u = new URL(currentUrl);
       const port = u.port ? Number(u.port) : 443;
@@ -505,7 +510,9 @@ export class PureTsWispHttpClient implements StreamingHttpClient {
         ) {
           bs.close();
           if (hop >= 5) throw new Error(`http11: too many redirects for ${req.url}`);
-          currentUrl = new URL(loc, currentUrl).toString();
+          const nextUrl = new URL(loc, currentUrl).toString();
+          if (startedOnGsa) assertGsaRedirectTarget(nextUrl);
+          currentUrl = nextUrl;
           continue;
         }
 

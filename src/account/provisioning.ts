@@ -7,6 +7,7 @@ import {
   type DeviceIdentity,
 } from "../fairplay/identity.js";
 import type { HttpClient } from "../net/http.js";
+import { annotateGsaTlsError, isAppleGsaHost, isAppleHost } from "../net/root-cas.js";
 import { plistDecodeDict, plistEncode, type PlistDict } from "../util/plist.js";
 import type { DeviceProfileFile } from "../store/types.js";
 import { concat, fromB64, fromUtf8, putU32be, putU64be, toB64, toHex, u32be, utf8 } from "../util/bytes.js";
@@ -640,27 +641,49 @@ export async function provisionStore(
   if (!finishURL) throw new Error("auth: bag missing amd-finish-provisioning");
 
   // 2. GSA Lookup
-  const lookupResp = await http.do({
-    method: "GET",
-    url: GSA_LOOKUP_URL,
-    headers: controlHeaders,
-    signal,
-  });
+  let lookupResp;
+  try {
+    lookupResp = await http.do({
+      method: "GET",
+      url: GSA_LOOKUP_URL,
+      headers: controlHeaders,
+      signal,
+    });
+  } catch (err) {
+    const annotated = annotateGsaTlsError(err);
+    throw new Error(`auth: GSA lookup: ${annotated.message}`, { cause: annotated });
+  }
   if (lookupResp.status !== 200) throw new Error(`auth: GSA lookup failed (HTTP ${lookupResp.status})`);
   const lookup = decodePlistOrJSON(lookupResp.body);
   const urls = asDict(lookup.urls);
   const startURL = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
   if (!startURL) throw new Error("auth: GSA lookup missing midStartProvisioning");
+  let parsedStartURL: URL;
+  try {
+    parsedStartURL = new URL(startURL);
+  } catch {
+    throw new Error(`auth: unexpected midStartProvisioning URL ${JSON.stringify(startURL)}`);
+  }
+  if (parsedStartURL.protocol !== "https:" || !isAppleHost(parsedStartURL.hostname)) {
+    throw new Error(`auth: unexpected midStartProvisioning URL ${JSON.stringify(startURL)}`);
+  }
 
   // 3. StartProvisioning
   const emptyReq = utf8(plistEncode({ Header: {}, Request: {} }));
-  const startResp = await http.do({
-    method: "POST",
-    url: startURL,
-    headers: controlHeaders,
-    body: emptyReq,
-    signal,
-  });
+  const useGsaRoots = isAppleGsaHost(parsedStartURL.hostname);
+  let startResp;
+  try {
+    startResp = await http.do({
+      method: "POST",
+      url: startURL,
+      headers: controlHeaders,
+      body: emptyReq,
+      signal,
+    });
+  } catch (err) {
+    const wrapped = useGsaRoots ? annotateGsaTlsError(err) : err instanceof Error ? err : new Error(String(err));
+    throw new Error(`auth: start provisioning: ${wrapped.message}`, { cause: wrapped });
+  }
   if (startResp.status !== 200) {
     throw new Error(`auth: start provisioning failed (HTTP ${startResp.status})`);
   }

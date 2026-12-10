@@ -10,7 +10,7 @@ import {
   verifyTls13CertVerify,
   type ParsedCert,
 } from "./x509.js";
-import { APPLE_ROOT_CA_PEM, PUBLIC_ROOT_CAS_PEM } from "./root-cas.js";
+import { APPLE_ROOT_CAS_PEM, PUBLIC_ROOT_CAS_PEM, isAppleGsaHost } from "./root-cas.js";
 
 const CONTENT_CHANGE_CIPHER_SPEC = 20;
 const CONTENT_ALERT = 21;
@@ -66,17 +66,17 @@ interface TrafficKeys {
 }
 
 let cachedPublicRoots: ParsedCert[] | null = null;
-let cachedAppleRoot: ParsedCert | null = null;
+let cachedAppleRoots: ParsedCert[] | null = null;
 
 function getTrustedRoots(includeAppleRootCA: boolean): ParsedCert[] {
   if (!cachedPublicRoots) {
     cachedPublicRoots = PUBLIC_ROOT_CAS_PEM.map((pem) => parseCertificate(pemToDer(pem)));
   }
   if (!includeAppleRootCA) return cachedPublicRoots;
-  if (!cachedAppleRoot) {
-    cachedAppleRoot = parseCertificate(pemToDer(APPLE_ROOT_CA_PEM));
+  if (!cachedAppleRoots) {
+    cachedAppleRoots = APPLE_ROOT_CAS_PEM.map((pem) => parseCertificate(pemToDer(pem)));
   }
-  return [...cachedPublicRoots, cachedAppleRoot];
+  return [...cachedPublicRoots, ...cachedAppleRoots];
 }
 
 function u16(v: number): Uint8Array {
@@ -538,7 +538,7 @@ export class Tls13Stream implements ByteStream {
       return { type: full[0]!, full, body: full.subarray(4) };
     };
 
-    const trustedRoots = getTrustedRoots(opts.includeAppleRootCA ?? true);
+    const trustedRoots = getTrustedRoots(opts.includeAppleRootCA ?? isAppleGsaHost(hostname));
     let leafCert: ParsedCert | null = null;
     let certVerified = false;
 
