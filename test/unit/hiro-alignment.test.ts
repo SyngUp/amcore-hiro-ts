@@ -5,6 +5,7 @@ import {
   AuthoritativeClock,
   StoreAuthClient,
   XP_REGISTER_URL,
+  deviceProfileUserAgent,
   evaluateSubscriptionStatus,
   formatDispatchFailure,
   isAmdClockRetryable,
@@ -12,12 +13,15 @@ import {
   openSAPSession,
   provisionStore,
   serviceErrorHint,
+  storefrontRegion,
 } from "../../src/account/index.js";
 import {
+  ANDROID_DEVICE_MODELS,
   androidClientInfo,
   androidUserAgent,
   buildIdentity,
   identityFromUsername,
+  normalizeAndroidUserAgent,
 } from "../../src/fairplay/identity.js";
 import { sha256 } from "../../src/crypto/sha256.js";
 import { toHex } from "../../src/util/bytes.js";
@@ -590,7 +594,7 @@ describe("Hiro feature alignment", () => {
       expect(restricted.state).toBe("restricted");
       expect(restricted.rawStatus).toBe("restricted");
       expect(serviceErrorHint("-29004")).toContain("invalid device state");
-      expect(serviceErrorHint("5113")).toContain("subscription playback authorization refused");
+      expect(serviceErrorHint("5113")).toContain("FairPlay subscription keybag/sbsync refresh refused");
       expect(serviceErrorHint("3006")).toContain("account authorization refused");
     });
 
@@ -1419,6 +1423,78 @@ describe("Hiro feature alignment", () => {
       expect(radioOut.stationType).toBe("episode");
       expect(radioOut.recording?.data.byteLength).toBeGreaterThan(0);
       expect(parseTopLevelBoxes(radioOut.recording!.data, false).map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
+    });
+
+    it("pins all Android models to dt:66, normalizes legacy UAs, maps Turkey storefront, and retries SetUserAndReset", async () => {
+      for (const m of ANDROID_DEVICE_MODELS) {
+        expect(m.dt).toBe("66");
+      }
+      expect(normalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)")).toBe(
+        "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)",
+      );
+      expect(normalizeAndroidUserAgent("CustomAgent/1.0 (dt:65)")).toBe("CustomAgent/1.0 (dt:65)");
+      const legacyDev = makeFakeDevice();
+      legacyDev.user_agent = "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:64)";
+      expect(deviceProfileUserAgent(legacyDev)).toBe(
+        "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:66)",
+      );
+
+      expect(storefrontCountryCode("143480-2,31")).toBe("tr");
+      expect(storefrontRegion("143480-2,31")).toEqual({ locale: "tr_TR", timeZone: "Europe/Istanbul" });
+      expect(resolveStorefrontLanguage("143480-2,31")).toEqual({ language: "tr-TR" });
+
+      let nativeCalls = 0;
+      const seenSF: string[] = [];
+      const seenLang: string[] = [];
+      const seenCookie: string[] = [];
+      const http: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            return makeResp(200, JSON.stringify({
+              urlBag: {
+                storeFrontId: "143441",
+                "storefront-header-suffix": "-1,29",
+                authenticateAccount: "https://auth.example/native",
+              },
+            }), {}, req.url);
+          }
+          nativeCalls += 1;
+          seenSF.push(req.headers?.["X-Apple-Store-Front"] ?? "");
+          seenLang.push(req.headers?.["Accept-Language"] ?? "");
+          seenCookie.push(req.headers?.["Cookie"] ?? "");
+          if (nativeCalls === 1) {
+            return makeResp(
+              200,
+              plistEncode({ action: { kind: "SetUserAndReset" }, "m-allowed": false }),
+              { "x-set-apple-store-front": "143480-2,31", "set-cookie": "itspod=6; Path=/" },
+              req.url,
+            );
+          }
+          return makeResp(
+            200,
+            plistEncode({
+              action: { kind: "SetUserAndReset" },
+              "m-allowed": true,
+              dsPersonId: "17741610157",
+              passwordToken: "tr-token",
+            }),
+            { "x-set-apple-store-front": "143480-2,31" },
+            req.url,
+          );
+        },
+      };
+      const auth = new StoreAuthClient(http, makeFakeDevice());
+      (auth as unknown as { sap: { ready: () => boolean; base64Sign: () => string } }).sap = {
+        ready: () => true,
+        base64Sign: () => "c2ln",
+      };
+      const sess = await auth.login("user@example.com", "pw");
+      expect(nativeCalls).toBe(2);
+      expect(seenSF).toEqual(["143441-1,29", "143480-2,31"]);
+      expect(seenLang[1]).toBe("tr-TR");
+      expect(seenCookie[1]).toContain("itspod=6");
+      expect(sess.storefront).toBe("143480-2,31");
+      expect(sess.passwordToken).toBe("tr-token");
     });
   });
 });

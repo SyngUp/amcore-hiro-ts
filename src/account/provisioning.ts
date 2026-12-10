@@ -5,6 +5,7 @@ import {
   androidUserAgent,
   deviceIDFromAndroidID,
   hardwareHashFromAndroidID,
+  normalizeAndroidUserAgent,
   storeGUIDFromAndroidID,
   type DeviceIdentity,
 } from "../fairplay/identity.js";
@@ -29,7 +30,12 @@ export const STOREFRONT_COUNTRY_CODES: Record<string, string> = {
   "143451": "lu", "143452": "nl", "143453": "pt", "143454": "es", "143455": "ca",
   "143456": "se", "143457": "no", "143458": "dk", "143459": "ch", "143460": "au",
   "143461": "nz", "143462": "jp", "143463": "hk", "143464": "sg", "143465": "cn",
-  "143466": "kr", "143467": "in", "143468": "mx", "143470": "tw", "143503": "br",
+  "143466": "kr", "143467": "in", "143468": "mx", "143469": "ru", "143470": "tw",
+  "143471": "vn", "143472": "za", "143473": "my", "143474": "ph", "143475": "th",
+  "143476": "id", "143478": "pl", "143479": "sa", "143480": "tr", "143481": "ae",
+  "143482": "hu", "143483": "cl", "143489": "cz", "143491": "il", "143492": "ua",
+  "143501": "co", "143503": "br", "143505": "ar", "143507": "pe", "143515": "mo",
+  "143516": "eg", "143561": "ng",
 };
 
 export const STOREFRONT_REGION: Record<string, { locale: string; timeZone: string }> = {
@@ -38,6 +44,7 @@ export const STOREFRONT_REGION: Record<string, { locale: string; timeZone: strin
   cn: { locale: "zh_CN", timeZone: "Asia/Shanghai" },
   jp: { locale: "ja_JP", timeZone: "Asia/Tokyo" },
   hk: { locale: "zh_HK", timeZone: "Asia/Hong_Kong" },
+  mo: { locale: "zh_MO", timeZone: "Asia/Macau" },
   tw: { locale: "zh_TW", timeZone: "Asia/Taipei" },
   kr: { locale: "ko_KR", timeZone: "Asia/Seoul" },
   de: { locale: "de_DE", timeZone: "Europe/Berlin" },
@@ -63,6 +70,27 @@ export const STOREFRONT_REGION: Record<string, { locale: string; timeZone: strin
   pt: { locale: "pt_PT", timeZone: "Europe/Lisbon" },
   gr: { locale: "el_GR", timeZone: "Europe/Athens" },
   lu: { locale: "fr_LU", timeZone: "Europe/Luxembourg" },
+  tr: { locale: "tr_TR", timeZone: "Europe/Istanbul" },
+  ru: { locale: "ru_RU", timeZone: "Europe/Moscow" },
+  vn: { locale: "vi_VN", timeZone: "Asia/Ho_Chi_Minh" },
+  za: { locale: "en_ZA", timeZone: "Africa/Johannesburg" },
+  my: { locale: "ms_MY", timeZone: "Asia/Kuala_Lumpur" },
+  ph: { locale: "en_PH", timeZone: "Asia/Manila" },
+  th: { locale: "th_TH", timeZone: "Asia/Bangkok" },
+  id: { locale: "id_ID", timeZone: "Asia/Jakarta" },
+  pl: { locale: "pl_PL", timeZone: "Europe/Warsaw" },
+  sa: { locale: "ar_SA", timeZone: "Asia/Riyadh" },
+  ae: { locale: "ar_AE", timeZone: "Asia/Dubai" },
+  hu: { locale: "hu_HU", timeZone: "Europe/Budapest" },
+  cl: { locale: "es_CL", timeZone: "America/Santiago" },
+  cz: { locale: "cs_CZ", timeZone: "Europe/Prague" },
+  il: { locale: "he_IL", timeZone: "Asia/Jerusalem" },
+  ua: { locale: "uk_UA", timeZone: "Europe/Kyiv" },
+  co: { locale: "es_CO", timeZone: "America/Bogota" },
+  ar: { locale: "es_AR", timeZone: "America/Argentina/Buenos_Aires" },
+  pe: { locale: "es_PE", timeZone: "America/Lima" },
+  eg: { locale: "ar_EG", timeZone: "Africa/Cairo" },
+  ng: { locale: "en_NG", timeZone: "Africa/Lagos" },
 };
 
 /** Reduces a numeric storefront header or two-letter code to a lowercase country code. */
@@ -95,8 +123,12 @@ export function bagRequestUrl(baseUrl = STORE_BAG_URL, storefront?: string | nul
 /** Resolves a DeviceProfileFile's effective User-Agent (persisted `user_agent` or derived Android UA). */
 export function deviceProfileUserAgent(device?: DeviceProfileFile | null): string {
   if (!device) return DEFAULT_AGENT;
-  if (device.user_agent?.trim()) return device.user_agent.trim();
-  if (!device.platform_name || device.platform_name === "store" || device.platform_name === "android") {
+  const isAndroid = !device.platform_name || device.platform_name === "store" || device.platform_name === "android";
+  if (device.user_agent?.trim()) {
+    const trimmed = device.user_agent.trim();
+    return isAndroid ? normalizeAndroidUserAgent(trimmed) : trimmed;
+  }
+  if (isAndroid) {
     return androidUserAgent(device.android_id);
   }
   return DEFAULT_AGENT;

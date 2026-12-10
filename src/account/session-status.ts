@@ -506,7 +506,7 @@ export function serviceErrorHint(
       case "-29004":
         return "invalid device state; verify or reprovision the store device profile";
       case "5113":
-        return "subscription playback authorization refused; verify active Apple Music subscription for this storefront or re-authenticate";
+        return "FairPlay subscription keybag/sbsync refresh refused; verify store profile User-Agent carries (dt:66) and active Apple Music subscription, then re-authenticate";
       case "3006":
         return "account authorization refused for playback; re-authenticate and verify subscription eligibility";
       case "5008":

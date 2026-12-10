@@ -313,6 +313,7 @@ export class StoreAuthClient {
     const jar = new CookieJar();
     let code = (opts?.twoFactorCode ?? "").replace(/\s+/g, "");
     let retried = false;
+    let storefrontSwitched = false;
     let redirects = 0;
     let provisioned = false;
 
@@ -413,6 +414,19 @@ export class StoreAuthClient {
       const failure = stringField(res, "failureType");
       const custMsg = stringField(res, "customerMessage");
       const statusStr = stringField(res, "status");
+      const nextStorefront = header(resp, "x-set-apple-store-front").trim();
+      if (
+        !storefrontSwitched &&
+        actionKind === "SetUserAndReset" &&
+        !failure &&
+        !errCode &&
+        nextStorefront &&
+        nextStorefront !== this.storefront
+      ) {
+        this.storefront = nextStorefront;
+        storefrontSwitched = true;
+        continue;
+      }
       if (errCode === "-22947" || (!failure && custMsg === "MZFinance.BadLogin.Configurator_message")) {
         if (code) throw new Error("验证码无效或已过期 (-22947)");
         if (!opts?.onTwoFactorRequired) throw new TwoFactorRequiredError();
@@ -430,6 +444,15 @@ export class StoreAuthClient {
       if (errCode) parts.push(`errorCode ${errCode}`);
       parts.push(`customer ${custMsg || "-"}`);
       parts.push(`action ${actionKind || "-"}`);
+      if (res["m-allowed"] === false) {
+        parts.push("m-allowed false");
+      } else if (actionKind === "SetUserAndReset") {
+        const missing: string[] = [];
+        if (!mAllowed) missing.push("m-allowed");
+        if (!dsid) missing.push("dsPersonId");
+        if (!pwTok) missing.push("passwordToken");
+        if (missing.length > 0) parts.push(`missing ${missing.join("/")}`);
+      }
       if (statusStr && statusStr !== "0") parts.push(`status ${statusStr}`);
       const dialog = asDict(res.dialog);
       const dialogKind = stringField(dialog, "kind") || stringField(dialog, "type");

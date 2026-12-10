@@ -97,21 +97,33 @@ export interface AndroidDeviceModel {
   dt: string;
 }
 
-/** Rotating table of real Android handsets aligned with Hiro's identity.ANDROID_DEVICE_MODELS. */
+/**
+ * Rotating table of real Android handsets aligned with Hiro's identity.ANDROID_DEVICE_MODELS.
+ * All entries use Apple's AMS Android Music device type (dt:66, matching 0x42 in sbsync TLV #2
+ * and SAP device_type=66) because non-66 tokens trigger HTTP 401 or 5113
+ * (MZFairplay.subtoolRefreshBagError_message) on subPlaybackDispatch.
+ */
 export const ANDROID_DEVICE_MODELS: readonly AndroidDeviceModel[] = [
-  { model: "Pixel 7", osVersion: "13", build: "TQ3A.230805.001", dt: "65" },
+  { model: "Pixel 7", osVersion: "13", build: "TQ3A.230805.001", dt: "66" },
   { model: "Pixel 8", osVersion: "14", build: "UQ1A.240205.004", dt: "66" },
-  { model: "Pixel 8 Pro", osVersion: "14", build: "UQ1A.240205.004", dt: "67" },
-  { model: "SM-S918B", osVersion: "14", build: "UP1A.231005.007", dt: "67" },
+  { model: "Pixel 8 Pro", osVersion: "14", build: "UQ1A.240205.004", dt: "66" },
+  { model: "SM-S918B", osVersion: "14", build: "UP1A.231005.007", dt: "66" },
   { model: "SM-G991B", osVersion: "13", build: "TP1A.220624.014", dt: "66" },
-  { model: "22081212C", osVersion: "13", build: "TP1A.220624.014", dt: "65" },
-  { model: "V2134A", osVersion: "13", build: "TP1A.220624.014", dt: "64" },
+  { model: "22081212C", osVersion: "13", build: "TP1A.220624.014", dt: "66" },
+  { model: "V2134A", osVersion: "13", build: "TP1A.220624.014", dt: "66" },
   { model: "SM-A536B", osVersion: "14", build: "UP1A.231005.007", dt: "66" },
-  { model: "moto g84 5G", osVersion: "14", build: "U1SMS34.102-13-6", dt: "65" },
-  { model: "CPH2451", osVersion: "13", build: "TP1A.220905.001", dt: "64" },
+  { model: "moto g84 5G", osVersion: "14", build: "U1SMS34.102-13-6", dt: "66" },
+  { model: "CPH2451", osVersion: "13", build: "TP1A.220905.001", dt: "66" },
 ];
 
 const ANDROID_UA_SALT = "hiro:ua-model:v1:";
+const ANDROID_UA_DT_RE = /^(Music\/\S+\s+Android\/.*)\(dt:(?!66\))\d+\)$/;
+
+/** Rewrites legacy persisted Android Music UAs carrying dt!=66 back to (dt:66). */
+export function normalizeAndroidUserAgent(ua: string): string {
+  if (!ua) return ua;
+  return ua.replace(ANDROID_UA_DT_RE, "$1(dt:66)");
+}
 
 /** Deterministically selects an Android device model for `androidID` (exact SHA-1 modulo parity with Hiro/Go). */
 export function androidDeviceModel(androidID: string): AndroidDeviceModel {
