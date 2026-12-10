@@ -744,7 +744,7 @@ describe("Hiro feature alignment", () => {
       expect(sess.userAgent).toBe(wantUA);
       expect(sess.machine_id).toBeTruthy();
 
-      // 2. openSAPSession best-effort xp.mzstatic.com/register probe
+      // 2. openSAPSession best-effort xp.apple.com/register probe
       const sapUrls: string[] = [];
       const sapHttp: HttpClient = {
         async do(req: HttpRequest): Promise<HttpResponse> {

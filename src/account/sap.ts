@@ -44,7 +44,8 @@ const SAP_MIN_BLOB = 448;
 const SAP_MAX_BLOB = 464;
 
 /** Best-effort registration probe sent by Android clients before SAP cert fetch (Hiro 9bc4b00). */
-export const XP_REGISTER_URL = "https://xp.mzstatic.com/register";
+export const XP_REGISTER_URL = "https://xp.apple.com/register";
+export const XP_REGISTER_TIMEOUT_MS = 3_000;
 
 export interface SAPEntropy {
   initial: Uint8Array; // 104B
@@ -653,15 +654,29 @@ export async function openSAPSession(
   const setupURL = typeof bag["sign-sap-setup"] === "string" ? bag["sign-sap-setup"] : "";
   if (!certURL || !setupURL) throw new Error("auth: bag missing SAP setup endpoints");
 
+  const probeController = new AbortController();
+  const onParentAbort = () => probeController.abort(signal?.reason);
+  if (signal?.aborted) {
+    probeController.abort(signal.reason);
+  } else if (signal) {
+    signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const probeTimer = setTimeout(
+    () => probeController.abort(new Error("xp register probe timeout")),
+    XP_REGISTER_TIMEOUT_MS,
+  );
   try {
     await http.do({
       method: "GET",
       url: XP_REGISTER_URL,
       headers: { "User-Agent": commonHeaders["User-Agent"] ?? "" },
-      signal,
+      signal: probeController.signal,
     });
   } catch {
     // best-effort Android registration probe
+  } finally {
+    clearTimeout(probeTimer);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 
   const certResp = await http.do({ method: "GET", url: certURL, headers: commonHeaders, signal });
