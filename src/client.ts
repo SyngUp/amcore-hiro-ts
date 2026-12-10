@@ -20,6 +20,8 @@ import {
   formatDispatchFailure,
   isAmdClockRetryable,
   isDeviceLimitDoc,
+  sanitizeAccountFlags,
+  sanitizeSubscriptionStatus,
   sessionExpiredError,
   type SubscriptionStatus,
 } from "./account/session-status.js";
@@ -498,14 +500,20 @@ export class Client {
       const evaluated = evaluateSubscriptionStatus(doc as Record<string, unknown>, nowMs, ep);
       if (evaluated.active !== null) {
         if (evaluated.active) {
-          this.session.subscriptionStatus = doc as Record<string, unknown>;
-          await this.onSessionUpdated?.(this.session);
+          const sanitized = sanitizeSubscriptionStatus(doc);
+          if (sanitized) {
+            this.session.subscriptionStatus = sanitized;
+            await this.onSessionUpdated?.(this.session);
+          }
         }
         return evaluated;
       }
       if (ep === ACCOUNT_FLAGS_ENDPOINT && asDict(doc.accountFlags)) {
-        this.session.accountFlags = doc.accountFlags as Record<string, unknown>;
-        await this.onSessionUpdated?.(this.session);
+        const sanitizedFlags = sanitizeAccountFlags(doc.accountFlags);
+        if (sanitizedFlags) {
+          this.session.accountFlags = sanitizedFlags;
+          await this.onSessionUpdated?.(this.session);
+        }
         return { ...evaluated, state: "account_ok" };
       }
     }

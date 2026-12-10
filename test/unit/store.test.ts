@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -35,13 +35,29 @@ describe("store layer: MemoryStateStore, MemoryKeyCacheStore, NodeFsStateStore, 
     expect(key.algorithm.name).toBe("AES-GCM");
   });
 
-  it("reads/writes atomically in NodeFsStateStore and rejects path traversal", async () => {
+  it("reads/writes atomically with 0600/0700 permissions in NodeFsStateStore and rejects path traversal", async () => {
     const dir = await mkdtemp(join(tmpdir(), "amcore-hiro-ts-store-"));
     try {
       const fsStore = new NodeFsStateStore(dir);
-      await fsStore.set("accounts/u1/session.json", '{"dsid":"123"}');
-      expect(await fsStore.get("accounts/u1/session.json")).toBe('{"dsid":"123"}');
-      expect(await fsStore.list("accounts/")).toEqual(["accounts/u1/session.json"]);
+      await Promise.all([
+        fsStore.set("accounts/u1/device.json", '{"guid":"g1"}'),
+        fsStore.set("accounts/u1/session.json", '{"dsid":"123"}'),
+        fsStore.set("accounts/u1/session.json", '{"dsid":"456"}'),
+      ]);
+      expect(await fsStore.get("accounts/u1/device.json")).toBe('{"guid":"g1"}');
+      expect(['{"dsid":"123"}', '{"dsid":"456"}']).toContain(await fsStore.get("accounts/u1/session.json"));
+      expect(await fsStore.list("accounts/")).toEqual([
+        "accounts/u1/device.json",
+        "accounts/u1/session.json",
+      ]);
+      if (process.platform !== "win32") {
+        const dirMode = (await stat(join(dir, "accounts", "u1"))).mode & 0o777;
+        const devMode = (await stat(join(dir, "accounts", "u1", "device.json"))).mode & 0o777;
+        const sessMode = (await stat(join(dir, "accounts", "u1", "session.json"))).mode & 0o777;
+        expect(dirMode).toBe(0o700);
+        expect(devMode).toBe(0o600);
+        expect(sessMode).toBe(0o600);
+      }
       await expect(fsStore.get("..")).rejects.toThrow(/invalid key/);
     } finally {
       await rm(dir, { recursive: true, force: true });

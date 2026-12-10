@@ -6,8 +6,8 @@ import {
   storeGUIDFromAndroidID,
   type DeviceIdentity,
 } from "../fairplay/identity.js";
-import type { HttpClient } from "../net/http.js";
-import { annotateGsaTlsError, isAppleGsaHost, isAppleHost } from "../net/root-cas.js";
+import { header, type HttpClient, type HttpRequest, type HttpResponse } from "../net/http.js";
+import { annotateGsaTlsError, assertGsaRedirectTarget, isAppleGsaHost, isAppleHost } from "../net/root-cas.js";
 import { plistDecodeDict, plistEncode, type PlistDict } from "../util/plist.js";
 import type { DeviceProfileFile } from "../store/types.js";
 import { concat, fromB64, fromUtf8, putU32be, putU64be, toB64, toHex, u32be, utf8 } from "../util/bytes.js";
@@ -593,6 +593,37 @@ function asDict(v: unknown): PlistDict | undefined {
 }
 
 /**
+ * Executes a request against an Apple GSA endpoint using manual redirects so
+ * non-HTTPS or non-GSA redirects are refused regardless of HttpClient transport.
+ */
+async function doGsaRequest(http: HttpClient, req: HttpRequest): Promise<HttpResponse> {
+  let currentUrl = req.url;
+  let currentReq = req;
+  for (let hops = 0; ; hops++) {
+    assertGsaRedirectTarget(currentUrl);
+    const resp = await http.do({ ...currentReq, url: currentUrl, redirect: "manual" });
+    const loc = header(resp, "location");
+    if (loc && [301, 302, 303, 307, 308].includes(resp.status)) {
+      if (hops >= 10) {
+        throw new Error("auth: GSA provisioning stopped after 10 redirects");
+      }
+      const nextUrl = new URL(loc, currentUrl).toString();
+      assertGsaRedirectTarget(nextUrl);
+      currentUrl = nextUrl;
+      if (
+        resp.status === 303 ||
+        ((resp.status === 301 || resp.status === 302) &&
+          currentReq.method.toUpperCase() === "POST")
+      ) {
+        currentReq = { ...currentReq, method: "GET", body: undefined };
+      }
+      continue;
+    }
+    return resp;
+  }
+}
+
+/**
  * Performs live Apple Store ADI provisioning (Bag -> GSA lookup -> StartProvisioning -> EndProvisioning)
  * and returns a ready-to-use DeviceProfileFile compatible with amcore-hiro-go device.json.
  */
@@ -639,11 +670,20 @@ export async function provisionStore(
   if (urlBag) bag = urlBag;
   const finishURL = typeof bag["amd-finish-provisioning"] === "string" ? bag["amd-finish-provisioning"] : "";
   if (!finishURL) throw new Error("auth: bag missing amd-finish-provisioning");
+  let parsedFinishURL: URL;
+  try {
+    parsedFinishURL = new URL(finishURL);
+  } catch {
+    throw new Error(`auth: unexpected amd-finish-provisioning URL ${JSON.stringify(finishURL)}`);
+  }
+  if (parsedFinishURL.protocol !== "https:" || !isAppleHost(parsedFinishURL.hostname)) {
+    throw new Error(`auth: unexpected amd-finish-provisioning URL ${JSON.stringify(finishURL)}`);
+  }
 
   // 2. GSA Lookup
   let lookupResp;
   try {
-    lookupResp = await http.do({
+    lookupResp = await doGsaRequest(http, {
       method: "GET",
       url: GSA_LOOKUP_URL,
       headers: controlHeaders,
@@ -671,15 +711,16 @@ export async function provisionStore(
   // 3. StartProvisioning
   const emptyReq = utf8(plistEncode({ Header: {}, Request: {} }));
   const useGsaRoots = isAppleGsaHost(parsedStartURL.hostname);
+  const startReq: HttpRequest = {
+    method: "POST",
+    url: startURL,
+    headers: controlHeaders,
+    body: emptyReq,
+    signal,
+  };
   let startResp;
   try {
-    startResp = await http.do({
-      method: "POST",
-      url: startURL,
-      headers: controlHeaders,
-      body: emptyReq,
-      signal,
-    });
+    startResp = useGsaRoots ? await doGsaRequest(http, startReq) : await http.do(startReq);
   } catch (err) {
     const wrapped = useGsaRoots ? annotateGsaTlsError(err) : err instanceof Error ? err : new Error(String(err));
     throw new Error(`auth: start provisioning: ${wrapped.message}`, { cause: wrapped });

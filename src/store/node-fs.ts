@@ -1,9 +1,11 @@
 // Node.js filesystem StateStore with atomic 0600/0700 writes.
 // Restricted to Node-only runtimes (explicitly allowlisted in scripts/check-dag.mjs).
 
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { StateStore } from "./types.js";
+
+let tmpSeq = 0;
 
 function sanitizeRelPath(key: string): string {
   const parts = key
@@ -30,6 +32,16 @@ export class NodeFsStateStore implements StateStore {
     return full;
   }
 
+  private async ensurePrivateDir(targetDir: string): Promise<void> {
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    // Enforce 0700 on created subdirectories inside rootDir regardless of process umask.
+    let cur = targetDir;
+    while (cur !== this.rootDir && cur.startsWith(this.rootDir + "/")) {
+      await chmod(cur, 0o700);
+      cur = dirname(cur);
+    }
+  }
+
   async get(key: string): Promise<string | undefined> {
     try {
       return await readFile(this.pathFor(key), "utf8");
@@ -41,10 +53,20 @@ export class NodeFsStateStore implements StateStore {
 
   async set(key: string, value: string): Promise<void> {
     const full = this.pathFor(key);
-    await mkdir(dirname(full), { recursive: true, mode: 0o700 });
-    const tmp = `${full}.tmp.${process.pid}.${Date.now()}`;
-    await writeFile(tmp, value, { encoding: "utf8", mode: 0o600 });
-    await rename(tmp, full);
+    await this.ensurePrivateDir(dirname(full));
+    const tmp = `${full}.tmp.${process.pid}.${Date.now()}.${++tmpSeq}`;
+    try {
+      await writeFile(tmp, value, { encoding: "utf8", mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, full);
+    } catch (err) {
+      try {
+        await rm(tmp, { force: true });
+      } catch {
+        // best-effort cleanup of temp file
+      }
+      throw err;
+    }
   }
 
   async delete(key: string): Promise<void> {

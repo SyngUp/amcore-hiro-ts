@@ -99,6 +99,7 @@ export type SubscriptionState =
   | "active"
   | "expired"
   | "inactive"
+  | "restricted"
   | "unknown"
   | "account_ok"
   | "session_expired"
@@ -140,6 +141,122 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return undefined;
 }
 
+const SAFE_ACCOUNT_FLAG_KEYS = [
+  "isDisabledAccount",
+  "isRestrictedAccount",
+  "isInBadCredit",
+  "isInRestrictedRegion",
+  "isManagedAccount",
+  "underThirteen",
+  "hasAgreedToTerms",
+  "isInFamily",
+  "hasSubscriptionFamilySharingEnabled",
+] as const;
+
+const RESTRICTED_ACCOUNT_FLAG_LABELS: ReadonlyArray<readonly [string, string]> = [
+  ["isDisabledAccount", "account disabled"],
+  ["isRestrictedAccount", "account restricted"],
+  ["isInBadCredit", "account billing issue"],
+  ["isInRestrictedRegion", "account in restricted region"],
+];
+
+const SAFE_MUSIC_SUB_KEYS = [
+  "status",
+  "reason",
+  "expirationDate",
+  "isAutoRenewEnabled",
+  "isInFreeTrial",
+  "isInFreePeriod",
+  "isFamilySubscription",
+  "isPurchaser",
+  "isActive",
+  "isSubscribed",
+  "active",
+  "subscribed",
+] as const;
+
+/** Extracts only non-sensitive boolean account-availability flags for session.json (Hiro aligned). */
+export function sanitizeAccountFlags(raw: unknown): Record<string, boolean> | undefined {
+  const dict = asRecord(raw);
+  if (!dict) return undefined;
+  const out: Record<string, boolean> = {};
+  for (const key of SAFE_ACCOUNT_FLAG_KEYS) {
+    if (typeof dict[key] === "boolean") {
+      out[key] = dict[key] as boolean;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Retains only credential-free subscription status fields suitable for session.json (Hiro aligned). */
+export function sanitizeSubscriptionStatus(raw: unknown): Record<string, unknown> | undefined {
+  const dict = asRecord(raw);
+  if (!dict) return undefined;
+  const out: Record<string, unknown> = {};
+  const topStatus = dict.status;
+  if (
+    (typeof topStatus === "string" && topStatus.trim()) ||
+    (typeof topStatus === "number" && Number.isFinite(topStatus))
+  ) {
+    out.status = topStatus;
+  }
+  for (const key of ["isSubscribed", "isActive", "active", "subscribed"] as const) {
+    if (typeof dict[key] === "boolean") {
+      out[key] = dict[key];
+    }
+  }
+  const expMs = parseTimestampMs(dict.expirationDate);
+  if (expMs !== undefined) {
+    out.expirationDate = expMs;
+  }
+  const musicBlock = asRecord(dict.music);
+  if (musicBlock) {
+    const cleanMusic: Record<string, unknown> = {};
+    for (const key of SAFE_MUSIC_SUB_KEYS) {
+      const val = musicBlock[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val === "boolean" || (typeof val === "number" && Number.isFinite(val))) {
+        cleanMusic[key] = val;
+      } else if (typeof val === "string" && val.length <= 64 && !val.includes("@")) {
+        cleanMusic[key] = val;
+      }
+    }
+    if (Object.keys(cleanMusic).length > 0) {
+      out.music = cleanMusic;
+    }
+  }
+  const family = asRecord(dict.family);
+  if (family && typeof family.hasFamily === "boolean") {
+    out.family = { hasFamily: family.hasFamily };
+  }
+  if (Array.isArray(dict.terms)) {
+    const cleanTerms: Array<Record<string, unknown>> = [];
+    for (const item of dict.terms.slice(0, 4)) {
+      const tm = asRecord(item);
+      if (!tm) continue;
+      const entry: Record<string, unknown> = {};
+      if (typeof tm.type === "string" && tm.type.length <= 32) {
+        entry.type = tm.type;
+      }
+      for (const numKey of ["agreedToTerms", "latestTerms"] as const) {
+        const nv = tm[numKey];
+        if (typeof nv === "number" && Number.isInteger(nv)) {
+          entry[numKey] = nv;
+        } else if (typeof nv === "bigint") {
+          entry[numKey] = Number(nv);
+        }
+      }
+      if (Object.keys(entry).length > 0) {
+        cleanTerms.push(entry);
+      }
+    }
+    if (cleanTerms.length > 0) {
+      out.terms = cleanTerms;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Evaluates subscription status from a Store session account dict,
  * `getSubscriptionStatusSrv` response, or `account-flags` response.
@@ -152,6 +269,15 @@ export function evaluateSubscriptionStatus(
 ): SubscriptionStatus {
   if (!doc) {
     return { state: "unknown", active: null, source };
+  }
+
+  const acctFlags = asRecord(doc.accountFlags);
+  if (acctFlags) {
+    for (const [key, label] of RESTRICTED_ACCOUNT_FLAG_LABELS) {
+      if (acctFlags[key] === true) {
+        return { state: "restricted", active: false, reason: label, source };
+      }
+    }
   }
 
   const subDoc = asRecord(doc.subscriptionStatus) ?? doc;
@@ -304,6 +430,12 @@ export function serviceErrorHint(
         return "item is not available in the account's current storefront/region";
       case "-22947":
         return "two-factor authentication required; submit the 6-digit verification code";
+      case "-29004":
+        return "invalid device state; verify or reprovision the store device profile";
+      case "5113":
+        return "subscription playback authorization refused; verify active Apple Music subscription for this storefront or re-authenticate";
+      case "3006":
+        return "account authorization refused for playback; re-authenticate and verify subscription eligibility";
       case "5008":
       case "2002":
       case "2019":

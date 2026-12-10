@@ -6,7 +6,10 @@ import {
   formatDispatchFailure,
   isAmdClockRetryable,
   isClockAuthoritativeResponse,
+  provisionStore,
+  serviceErrorHint,
 } from "../../src/account/index.js";
+import { identityFromUsername } from "../../src/fairplay/identity.js";
 import {
   AmpApiClient,
   ArtworkCache,
@@ -545,7 +548,73 @@ describe("Hiro feature alignment", () => {
       expect(session.subscriptionStatus).toEqual({ status: "Enabled" });
 
       mode = "dialog-reject";
-      await expect(auth.login("user@example.com", "secret")).rejects.toThrow(/status 2038.*dialog terms.*updated iTunes terms/);
+      await expect(auth.login("user@example.com", "secret")).rejects.toThrow(/failure unknown.*status 2038.*dialog terms.*updated iTunes terms/);
+
+      // Restricted account flags and additional Hiro service error hints
+      const restricted = evaluateSubscriptionStatus({ accountFlags: { isDisabledAccount: true } });
+      expect(restricted.active).toBe(false);
+      expect(restricted.state).toBe("restricted");
+      expect(serviceErrorHint("-29004")).toContain("invalid device state");
+      expect(serviceErrorHint("5113")).toContain("subscription playback authorization refused");
+      expect(serviceErrorHint("3006")).toContain("account authorization refused");
+    });
+
+    it("guards GSA provisioning redirects and endpoint hosts across arbitrary HttpClients", async () => {
+      const id = identityFromUsername("gsa-guard@example.com");
+
+      // 1. Refuse GSA lookup redirect to non-GSA target
+      const badRedirectHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            return makeResp(
+              200,
+              plistEncode({ urlBag: { "amd-finish-provisioning": "https://buy.itunes.apple.com/finish" } }),
+              {},
+              req.url,
+            );
+          }
+          return makeResp(302, "", { location: "https://example.com/hijack" }, req.url);
+        },
+      };
+      await expect(provisionStore(badRedirectHttp, id)).rejects.toThrow(/refusing GSA redirect to non-GSA target/);
+
+      // 2. Refuse non-Apple amd-finish-provisioning URL
+      const badFinishHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          return makeResp(
+            200,
+            plistEncode({ urlBag: { "amd-finish-provisioning": "https://evil.example.com/finish" } }),
+            {},
+            req.url,
+          );
+        },
+      };
+      await expect(provisionStore(badFinishHttp, id)).rejects.toThrow(/unexpected amd-finish-provisioning URL/);
+
+      // 3. Allow GSA-to-GSA HTTPS redirect (gsa.apple.com -> gsas.apple.com)
+      const visited: string[] = [];
+      const gsaToGsaHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          visited.push(req.url);
+          if (req.url.includes("bag.xml")) {
+            return makeResp(
+              200,
+              plistEncode({ urlBag: { "amd-finish-provisioning": "https://buy.itunes.apple.com/finish" } }),
+              {},
+              req.url,
+            );
+          }
+          if (req.url.startsWith("https://gsa.apple.com/")) {
+            return makeResp(302, "", { location: "https://gsas.apple.com/grandslam/lookup" }, req.url);
+          }
+          if (req.url.startsWith("https://gsas.apple.com/")) {
+            return makeResp(500, "", {}, req.url);
+          }
+          throw new Error(`unexpected ${req.url}`);
+        },
+      };
+      await expect(provisionStore(gsaToGsaHttp, id)).rejects.toThrow(/GSA lookup failed \(HTTP 500\)/);
+      expect(visited).toContain("https://gsas.apple.com/grandslam/lookup");
     });
 
     it("retries Client.dispatch once on AMD-Action refusal and formats dispatch failures", async () => {

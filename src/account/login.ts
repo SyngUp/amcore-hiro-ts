@@ -14,7 +14,12 @@ import {
   provisionStore,
 } from "./provisioning.js";
 import { openSAPSession, type SAPSession } from "./sap.js";
-import { extractDialogMessage, serviceErrorHint } from "./session-status.js";
+import {
+  extractDialogMessage,
+  sanitizeAccountFlags,
+  sanitizeSubscriptionStatus,
+  serviceErrorHint,
+} from "./session-status.js";
 
 export class TwoFactorRequiredError extends Error {
   constructor(message = "需要 6 位 Apple ID 双重认证验证码 (-22947)") {
@@ -111,7 +116,9 @@ export class CookieJar {
           : fallbackHost;
       const cpath = typeof entry.path === "string" && entry.path.trim() ? entry.path.trim() : "/";
       let expires: number | undefined;
-      if (typeof entry.expires === "string" && entry.expires.trim()) {
+      if (entry.expires instanceof Date && !Number.isNaN(entry.expires.getTime())) {
+        expires = Math.floor(entry.expires.getTime() / 1000);
+      } else if (typeof entry.expires === "string" && entry.expires.trim()) {
         const ts = Date.parse(entry.expires.trim());
         if (!Number.isNaN(ts)) expires = Math.floor(ts / 1000);
       } else if (typeof entry.expires === "number" && Number.isFinite(entry.expires)) {
@@ -308,10 +315,10 @@ export class StoreAuthClient {
           guid,
           machine_id: machineIDHeaderFromState(this.device.state),
         };
-        const subStatus = asDict(res.subscriptionStatus);
-        if (subStatus) sessionOut.subscriptionStatus = subStatus as Record<string, unknown>;
-        const acctFlags = asDict(res.accountFlags);
-        if (acctFlags) sessionOut.accountFlags = acctFlags as Record<string, unknown>;
+        const subStatus = sanitizeSubscriptionStatus(res.subscriptionStatus);
+        if (subStatus) sessionOut.subscriptionStatus = subStatus;
+        const acctFlags = sanitizeAccountFlags(res.accountFlags);
+        if (acctFlags) sessionOut.accountFlags = acctFlags;
         return sessionOut;
       }
 
@@ -332,8 +339,7 @@ export class StoreAuthClient {
         retried = true;
         continue;
       }
-      const parts: string[] = [];
-      if (failure) parts.push(`failure ${failure}`);
+      const parts: string[] = [`failure ${failure || "unknown"}`];
       if (errCode) parts.push(`errorCode ${errCode}`);
       parts.push(`customer ${custMsg || "-"}`);
       parts.push(`action ${actionKind || "-"}`);
