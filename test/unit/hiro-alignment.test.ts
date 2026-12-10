@@ -470,28 +470,51 @@ describe("Hiro feature alignment", () => {
       const staleExp = Date.parse("2025-01-01T00:00:00Z");
 
       const enabledRes = evaluateSubscriptionStatus(
-        { status: "Enabled", expirationDate: staleExp },
+        { music: { status: "Enabled", expirationDate: staleExp } },
         nowMs,
         "getSubscriptionStatusSrv",
       );
       expect(enabledRes.active).toBe(true);
       expect(enabledRes.state).toBe("active");
+      expect(enabledRes.expiresAtMs).toBeUndefined();
 
       const familyRes = evaluateSubscriptionStatus(
-        { family: { isInFamily: true }, expirationDate: staleExp },
+        {
+          subscriptionStatus: {
+            music: {
+              status: "Enabled",
+              reason: "Member",
+              isFamilySubscription: true,
+              isPurchaser: false,
+              expirationDate: staleExp,
+            },
+          },
+        },
         nowMs,
-        "getSubscriptionStatusSrv",
+        "session",
       );
       expect(familyRes.active).toBe(true);
       expect(familyRes.state).toBe("active");
+      expect(familyRes.isFamily).toBe(true);
+      expect(familyRes.expiresAtMs).toBeUndefined();
 
       const expiredRes = evaluateSubscriptionStatus(
-        { isSubscriptionActive: true, expirationDate: staleExp },
+        { music: { status: "Enabled", expirationDate: staleExp } },
         nowMs,
         "session",
       );
       expect(expiredRes.active).toBe(false);
       expect(expiredRes.state).toBe("expired");
+      expect(expiredRes.rawStatus).toBe("Enabled");
+
+      const canceledRes = evaluateSubscriptionStatus(
+        { music: { status: "Canceled" } },
+        nowMs,
+        "session",
+      );
+      expect(canceledRes.active).toBe(false);
+      expect(canceledRes.state).toBe("inactive");
+      expect(canceledRes.rawStatus).toBe("Canceled");
     });
 
     it("accepts direct native login without SetUserAndReset, merges body cookies, and surfaces dialog rejections", async () => {
@@ -565,6 +588,7 @@ describe("Hiro feature alignment", () => {
       const restricted = evaluateSubscriptionStatus({ accountFlags: { isDisabledAccount: true } });
       expect(restricted.active).toBe(false);
       expect(restricted.state).toBe("restricted");
+      expect(restricted.rawStatus).toBe("restricted");
       expect(serviceErrorHint("-29004")).toContain("invalid device state");
       expect(serviceErrorHint("5113")).toContain("subscription playback authorization refused");
       expect(serviceErrorHint("3006")).toContain("account authorization refused");

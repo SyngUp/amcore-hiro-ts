@@ -20,3 +20,5 @@
 pnpm check        # runs check:dag + typecheck + vitest + build
 pnpm goldens      # regenerates golden vectors from ../amcore-hiro-go via go test -overlay
 ```
+
+If `hiro-parity` is installed in `PATH`, also run `hiro-parity` after auth, login, provisioning, storefront, or session/subscription changes.

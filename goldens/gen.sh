@@ -4,7 +4,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-AMCORE=${AMCORE:-/home/lyjw/Private/SyngUp/amcore-hiro-go}
+AMCORE=${AMCORE:-$(cd "$HERE/../.." && pwd)/amcore-hiro-go}
 
 if go version >/dev/null 2>&1; then
   GO_CMD=(go)

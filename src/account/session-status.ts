@@ -110,8 +110,43 @@ export interface SubscriptionStatus {
   active: boolean | null;
   rawStatus?: string;
   expiresAtMs?: number;
+  isFamily?: boolean;
   reason?: string;
   source?: string;
+}
+
+const SUB_ACTIVE_STATES = new Set([
+  "enabled",
+  "active",
+  "subscribed",
+  "trial",
+  "in_trial",
+  "grace_period",
+]);
+
+const SUB_EXPIRED_STATES = new Set([
+  "expired",
+  "lapsed",
+  "billing_retry_expired",
+]);
+
+const SUB_INACTIVE_STATES = new Set([
+  "disabled",
+  "inactive",
+  "none",
+  "not_subscribed",
+  "notsubscribed",
+  "unsubscribed",
+  "canceled",
+  "cancelled",
+  "revoked",
+  "suspended",
+]);
+
+function optionalBool(m: Record<string, unknown> | undefined, key: string): boolean | undefined {
+  if (!m) return undefined;
+  const val = m[key];
+  return typeof val === "boolean" ? val : undefined;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | undefined {
@@ -200,7 +235,14 @@ export function sanitizeSubscriptionStatus(raw: unknown): Record<string, unknown
   ) {
     out.status = topStatus;
   }
-  for (const key of ["isSubscribed", "isActive", "active", "subscribed"] as const) {
+  for (const key of [
+    "isSubscribed",
+    "isActive",
+    "active",
+    "subscribed",
+    "isFamilySubscription",
+    "isPurchaser",
+  ] as const) {
     if (typeof dict[key] === "boolean") {
       out[key] = dict[key];
     }
@@ -268,149 +310,180 @@ export function evaluateSubscriptionStatus(
   source = "session",
 ): SubscriptionStatus {
   if (!doc) {
-    return { state: "unknown", active: null, source };
+    return { state: "unknown", active: null, isFamily: false, source };
   }
 
-  const acctFlags = asRecord(doc.accountFlags);
+  const accountBlock = asRecord(doc.account);
+  const acctFlags = asRecord(doc.accountFlags) ?? asRecord(accountBlock?.accountFlags);
   if (acctFlags) {
     for (const [key, label] of RESTRICTED_ACCOUNT_FLAG_LABELS) {
       if (acctFlags[key] === true) {
-        return { state: "restricted", active: false, reason: label, source };
-      }
-    }
-  }
-
-  const subDoc = asRecord(doc.subscriptionStatus) ?? doc;
-  const family = asRecord(subDoc.family) ?? asRecord(doc.family);
-  const termsList = Array.isArray(subDoc.terms) ? subDoc.terms : [];
-
-  const expiresAtMs =
-    parseTimestampMs(subDoc.expirationDate) ??
-    parseTimestampMs(subDoc.expiresAt) ??
-    parseTimestampMs(subDoc.expirationTime) ??
-    parseTimestampMs(doc.expirationDate);
-
-  const rawStatusStr =
-    cleanCode(subDoc.status) ||
-    cleanCode(subDoc.subscriptionStatus) ||
-    cleanCode(subDoc.state);
-  const lowStatus = rawStatusStr.toLowerCase();
-
-  // Check active Family Sharing entitlement first.
-  const hasFamilyActive =
-    subDoc.familySubscription === true ||
-    family?.hasFamily === true ||
-    family?.isInFamily === true ||
-    family?.hasFamilySubscription === true ||
-    family?.isSubscriptionShared === true;
-
-  // Check explicit `terms` entries (Apple Store often returns status="Enabled" in terms[]).
-  const hasEnabledTerm = termsList.some((item) => {
-    const t = asRecord(item);
-    if (!t) return false;
-    const s = cleanCode(t.status).toLowerCase();
-    return s === "enabled" || s === "active" || s === "subscribed";
-  });
-
-  if (lowStatus === "enabled" || lowStatus === "active" || lowStatus === "subscribed") {
-    return {
-      state: "active",
-      active: true,
-      rawStatus: rawStatusStr,
-      expiresAtMs,
-      source,
-    };
-  }
-  if (hasEnabledTerm || hasFamilyActive) {
-    return {
-      state: "active",
-      active: true,
-      rawStatus: rawStatusStr || (hasFamilyActive ? "family" : "Enabled"),
-      expiresAtMs,
-      source,
-    };
-  }
-  if (lowStatus === "disabled" || lowStatus === "inactive" || lowStatus === "cancelled" || lowStatus === "canceled") {
-    return {
-      state: "inactive",
-      active: false,
-      rawStatus: rawStatusStr,
-      expiresAtMs,
-      reason: `status=${rawStatusStr}`,
-      source,
-    };
-  }
-  if (lowStatus === "expired") {
-    return {
-      state: "expired",
-      active: false,
-      rawStatus: rawStatusStr,
-      expiresAtMs,
-      reason: "subscription expired",
-      source,
-    };
-  }
-
-  // Fallback to boolean flags in subscriptionStatus or accountFlags.
-  const flagSources = [subDoc, asRecord(doc.accountFlags), doc].filter(
-    (s): s is Record<string, unknown> => Boolean(s),
-  );
-  for (const src of flagSources) {
-    for (const bk of [
-      "isSubscriptionActive",
-      "isActive",
-      "hasSubscription",
-      "isAppleMusicSubscriber",
-      "isSubscriber",
-      "musicSubscriptionActive",
-    ]) {
-      const val = src[bk];
-      if (typeof val === "boolean") {
-        if (val) {
-          if (expiresAtMs !== undefined && expiresAtMs < nowMs) {
-            return {
-              state: "expired",
-              active: false,
-              rawStatus: `${bk}=true`,
-              expiresAtMs,
-              reason: "subscription expired",
-              source,
-            };
-          }
-          return {
-            state: "active",
-            active: true,
-            rawStatus: `${bk}=true`,
-            expiresAtMs,
-            source,
-          };
-        }
         return {
-          state: "inactive",
+          state: "restricted",
           active: false,
-          rawStatus: `${bk}=false`,
-          expiresAtMs,
-          reason: `${bk}=false`,
+          rawStatus: "restricted",
+          isFamily: false,
+          reason: label,
           source,
         };
       }
     }
   }
 
-  if (expiresAtMs !== undefined) {
-    if (expiresAtMs > nowMs) {
-      return { state: "active", active: true, expiresAtMs, source };
+  const subRoot =
+    asRecord(doc.subscriptionStatus) ??
+    asRecord(accountBlock?.subscriptionStatus) ??
+    doc;
+  const musicBlock = asRecord(subRoot.music);
+  const candidate = musicBlock ?? subRoot;
+
+  // Detect Family Sharing / shared-member entitlements. For Family Sharing
+  // members (isFamilySubscription=true or isPurchaser=false) and live
+  // getSubscriptionStatusSrv responses, Apple frequently returns status="Enabled"
+  // alongside a historical/past expirationDate from an earlier cycle.
+  const isFamily =
+    optionalBool(candidate, "isFamilySubscription") === true ||
+    optionalBool(subRoot, "isFamilySubscription") === true;
+  let isPurchaser = optionalBool(candidate, "isPurchaser");
+  if (isPurchaser === undefined && candidate !== subRoot) {
+    isPurchaser = optionalBool(subRoot, "isPurchaser");
+  }
+  const trustActiveOverPastExpiry =
+    source === SUBSCRIPTION_STATUS_ENDPOINT ||
+    isFamily ||
+    isPurchaser === false;
+
+  const expiresAtMs =
+    parseTimestampMs(candidate.expirationDate) ??
+    (candidate !== subRoot ? parseTimestampMs(subRoot.expirationDate) : undefined);
+
+  const rawStatusStr =
+    typeof candidate.status === "string" && candidate.status.trim()
+      ? candidate.status.trim()
+      : undefined;
+  const reasonText =
+    typeof candidate.reason === "string" && candidate.reason.trim()
+      ? candidate.reason.trim()
+      : undefined;
+
+  if (rawStatusStr !== undefined) {
+    const lowered = rawStatusStr.toLowerCase();
+    if (SUB_ACTIVE_STATES.has(lowered)) {
+      if (expiresAtMs !== undefined && expiresAtMs <= nowMs) {
+        if (trustActiveOverPastExpiry) {
+          return {
+            state: "active",
+            active: true,
+            rawStatus: rawStatusStr,
+            isFamily,
+            reason: reasonText,
+            source,
+          };
+        }
+        return {
+          state: "expired",
+          active: false,
+          rawStatus: rawStatusStr,
+          expiresAtMs,
+          isFamily,
+          reason: reasonText ?? `subscription expired (status=${rawStatusStr})`,
+          source,
+        };
+      }
+      return {
+        state: "active",
+        active: true,
+        rawStatus: rawStatusStr,
+        expiresAtMs,
+        isFamily,
+        reason: reasonText,
+        source,
+      };
     }
+    if (SUB_EXPIRED_STATES.has(lowered)) {
+      return {
+        state: "expired",
+        active: false,
+        rawStatus: rawStatusStr,
+        expiresAtMs,
+        isFamily,
+        reason: reasonText ?? `subscription status=${rawStatusStr}`,
+        source,
+      };
+    }
+    if (SUB_INACTIVE_STATES.has(lowered)) {
+      return {
+        state: "inactive",
+        active: false,
+        rawStatus: rawStatusStr,
+        expiresAtMs,
+        isFamily,
+        reason: reasonText ?? `subscription status=${rawStatusStr}`,
+        source,
+      };
+    }
+  }
+
+  for (const bk of ["isSubscribed", "isActive", "active", "subscribed", "isSubscriptionActive"] as const) {
+    const flag = candidate[bk];
+    if (typeof flag === "boolean") {
+      if (!flag) {
+        return {
+          state: "inactive",
+          active: false,
+          rawStatus: rawStatusStr ?? `${bk}=false`,
+          expiresAtMs,
+          isFamily,
+          reason: reasonText ?? `${bk}=false`,
+          source,
+        };
+      }
+      if (expiresAtMs !== undefined && expiresAtMs <= nowMs) {
+        if (trustActiveOverPastExpiry) {
+          return {
+            state: "active",
+            active: true,
+            rawStatus: rawStatusStr ?? `${bk}=true`,
+            isFamily,
+            reason: reasonText,
+            source,
+          };
+        }
+        return {
+          state: "expired",
+          active: false,
+          rawStatus: rawStatusStr ?? `${bk}=true(expired)`,
+          expiresAtMs,
+          isFamily,
+          reason: reasonText ?? "subscription expirationDate has passed",
+          source,
+        };
+      }
+      return {
+        state: "active",
+        active: true,
+        rawStatus: rawStatusStr ?? `${bk}=true`,
+        expiresAtMs,
+        isFamily,
+        reason: reasonText,
+        source,
+      };
+    }
+  }
+
+  if (expiresAtMs !== undefined && expiresAtMs <= nowMs) {
     return {
       state: "expired",
       active: false,
+      rawStatus: rawStatusStr,
       expiresAtMs,
-      reason: "subscription expired",
+      isFamily,
+      reason: reasonText ?? "subscription expirationDate has passed",
       source,
     };
   }
 
-  return { state: "unknown", active: null, rawStatus: rawStatusStr || undefined, source };
+  return { state: "unknown", active: null, rawStatus: rawStatusStr, expiresAtMs, isFamily, source };
 }
 
 export function serviceErrorHint(

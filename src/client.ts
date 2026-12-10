@@ -524,6 +524,7 @@ export class Client {
           this.session.accountFlags = sanitizedFlags;
           await this.onSessionUpdated?.(this.session);
         }
+        if (staleLocal) return staleLocal;
         return { ...evaluated, state: "account_ok" };
       }
     }
