@@ -1,5 +1,7 @@
 # amcore-hiro-ts
 
+> **Stability notice:** The `main` branch of this repository rapidly tracks the upstream implementation in [Hiro](https://github.com/SyngUp/Hiro) and may introduce unexpected issues or breaking changes. Please prefer tagged stable releases for production or downstream use.
+
 `amcore-hiro-ts` is a zero-runtime-dependency, pure-TypeScript Apple Music core library for browsers and JS runtimes, bringing native playback, download, and catalog capabilities (`amcore-hiro-go`, `amdl`, and `ringo`) directly into JavaScript without external wrapper daemons, Wasm, or business-logic proxies.
 
 Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), from which the project also takes its name (after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/character/153582)).
