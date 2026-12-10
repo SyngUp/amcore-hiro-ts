@@ -5,6 +5,7 @@ import {
   AuthoritativeClock,
   StoreAuthClient,
   XP_REGISTER_URL,
+  classifySessionFailure,
   deviceProfileUserAgent,
   evaluateSubscriptionStatus,
   formatDispatchFailure,
@@ -56,6 +57,7 @@ import {
   validateQualityPriority,
 } from "../../src/hls/index.js";
 import { lyricsSidecarName, renderLyrics } from "../../src/lyrics/index.js";
+import { sampleEntryChildStart } from "../../src/mp4/box.js";
 import { Manager } from "../../src/manager.js";
 import {
   StreamingMp4Parser,
@@ -1429,7 +1431,7 @@ describe("Hiro feature alignment", () => {
       for (const m of ANDROID_DEVICE_MODELS) {
         expect(m.dt).toBe("66");
       }
-      expect(normalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)")).toBe(
+      expect(normalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65) ")).toBe(
         "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)",
       );
       expect(normalizeAndroidUserAgent("CustomAgent/1.0 (dt:65)")).toBe("CustomAgent/1.0 (dt:65)");
@@ -1495,6 +1497,100 @@ describe("Hiro feature alignment", () => {
       expect(seenCookie[1]).toContain("itspod=6");
       expect(sess.storefront).toBe("143480-2,31");
       expect(sess.passwordToken).toBe("tr-token");
+    });
+
+    it("guards existing provisioned device from SP re-provisioning, normalizes session UA, clears 2FA code on storefront reset, and handles QuickTime v1/v2 sample entries", async () => {
+      // 1. 5113 / 3076 / 3077 / 3046 / 9999 are never classified as expired sessions
+      for (const code of ["5113", "3076", "3077", "3046", "9999"]) {
+        expect(classifySessionFailure(200, { failureType: code })).toBeNull();
+      }
+
+      // 2. Client.userAgent normalizes legacy dt!=66 persisted session.userAgent
+      const legacySession = makeFakeSession();
+      legacySession.userAgent = "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65) ";
+      const c = new Client(makeFakeDevice(), legacySession, {
+        http: { async do() { throw new Error("unused"); } },
+      });
+      expect(c.userAgent).toBe("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)");
+
+      // 3. Existing provisioned device must NOT invoke SP provisioner on AMD-Action::SP
+      let spCalled = false;
+      const spHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            return makeResp(200, JSON.stringify({ urlBag: { authenticateAccount: "https://auth.example/native" } }), {}, req.url);
+          }
+          return makeResp(
+            200,
+            plistEncode({ "m-allowed": false, customerMessage: "AMD-Action::SP" }),
+            { "x-apple-amd-action": "SP", "x-apple-amd-data": "c3BpbQ==" },
+            req.url,
+          );
+        },
+      };
+      const spAuth = new StoreAuthClient(spHttp, makeFakeDevice(), {
+        provisioner: async () => {
+          spCalled = true;
+          return makeFakeDevice();
+        },
+      });
+      (spAuth as unknown as { sap: { ready: () => boolean; base64Sign: () => string } }).sap = {
+        ready: () => true,
+        base64Sign: () => "c2ln",
+      };
+      await expect(spAuth.login("user@example.com", "pw")).rejects.toThrow();
+      expect(spCalled).toBe(false);
+
+      // 4. Post-2FA SetUserAndReset storefront switch clears already-consumed 2FA code on retry
+      const seenBodies: string[] = [];
+      let calls = 0;
+      const post2faHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            return makeResp(200, JSON.stringify({
+              urlBag: {
+                storeFrontId: "143441",
+                "storefront-header-suffix": "-1,29",
+                authenticateAccount: "https://auth.example/native",
+              },
+            }), {}, req.url);
+          }
+          calls += 1;
+          seenBodies.push(typeof req.body === "string" ? req.body : new TextDecoder().decode(req.body));
+          if (calls === 1) {
+            return makeResp(
+              200,
+              plistEncode({ action: { kind: "SetUserAndReset" }, "m-allowed": false }),
+              { "x-set-apple-store-front": "143480-2,31" },
+              req.url,
+            );
+          }
+          return makeResp(
+            200,
+            plistEncode({ action: { kind: "SetUserAndReset" }, "m-allowed": true, dsPersonId: "1", passwordToken: "ok" }),
+            { "x-set-apple-store-front": "143480-2,31" },
+            req.url,
+          );
+        },
+      };
+      const post2faAuth = new StoreAuthClient(post2faHttp, makeFakeDevice());
+      (post2faAuth as unknown as { sap: { ready: () => boolean; base64Sign: () => string } }).sap = {
+        ready: () => true,
+        base64Sign: () => "c2ln",
+      };
+      const post2faSess = await post2faAuth.login("user@example.com", "pw", { twoFactorCode: "654321" });
+      expect(post2faSess.passwordToken).toBe("ok");
+      expect(seenBodies[0]).toContain("<string>pw654321</string>");
+      expect(seenBodies[1]).toContain("<string>pw</string>");
+
+      // 5. QuickTime AudioSampleEntry v1 (44B) and v2 (64B) child box offset detection
+      const alacAtom = writeBox("alac", new Uint8Array(28));
+      for (const hdrSize of [28, 44, 64]) {
+        const payload = new Uint8Array(hdrSize + alacAtom.byteLength);
+        payload.set(alacAtom, hdrSize);
+        const entry = writeBox("alac", payload);
+        expect(sampleEntryChildStart(entry, "alac", 8, entry.byteLength)).toBe(8 + hdrSize);
+      }
     });
   });
 });

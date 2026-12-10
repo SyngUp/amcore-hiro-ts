@@ -122,7 +122,9 @@ const ANDROID_UA_DT_RE = /^(Music\/\S+\s+Android\/.*)\(dt:(?!66\))\d+\)$/;
 /** Rewrites legacy persisted Android Music UAs carrying dt!=66 back to (dt:66). */
 export function normalizeAndroidUserAgent(ua: string): string {
   if (!ua) return ua;
-  return ua.replace(ANDROID_UA_DT_RE, "$1(dt:66)");
+  const trimmed = ua.trim();
+  if (!trimmed) return ua;
+  return trimmed.replace(ANDROID_UA_DT_RE, "$1(dt:66)");
 }
 
 /** Deterministically selects an Android device model for `androidID` (exact SHA-1 modulo parity with Hiro/Go). */

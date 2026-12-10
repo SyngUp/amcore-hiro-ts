@@ -2,7 +2,7 @@
 // (ported from amcore-hiro-go/mp4/alacfix.go).
 
 import { u32be } from "../util/bytes.js";
-import { findChild } from "./box.js";
+import { findChild, sampleEntryChildStart } from "./box.js";
 
 export interface AlacParams {
   maxSamplesPerFrame: number;
@@ -115,7 +115,7 @@ export function extractAlacParamsFromInit(init: Uint8Array): AlacParams | null {
   if (!stsd || stsd.end - stsd.dataStart < 16) return null;
   const entry = findChild(init, stsd.dataStart + 8, stsd.end, "alac");
   if (!entry) return null;
-  const childStart = entry.dataStart + 28;
+  const childStart = sampleEntryChildStart(init, entry.type, entry.dataStart, entry.end);
   if (childStart >= entry.end) return null;
   const direct = findChild(init, childStart, entry.end, "alac");
   if (direct) return parseAlacCookie(init.subarray(direct.dataStart, direct.end));

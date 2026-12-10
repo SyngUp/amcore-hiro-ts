@@ -4,7 +4,7 @@
 //   - AudioCodecRegistry: auto-selects or lets callers plug in custom decoders (e.g. Wasm FLAC/EC-3)
 
 import { extractAlacParamsFromInit, type AlacParams } from "../mp4/alacfix.js";
-import { findChild } from "../mp4/box.js";
+import { findChild, sampleEntryChildStart } from "../mp4/box.js";
 import { PureTsAlacDecoder } from "./alac-decoder.js";
 
 export interface DecodedPcmFrame {
@@ -49,8 +49,10 @@ export function extractAacDescriptionFromInit(init: Uint8Array): Uint8Array | un
   const stsd = findChild(init, stbl.dataStart, stbl.end, "stsd");
   if (!stsd || stsd.end - stsd.dataStart < 16) return undefined;
   const mp4a = findChild(init, stsd.dataStart + 8, stsd.end, "mp4a");
-  if (!mp4a || mp4a.dataStart + 28 >= mp4a.end) return undefined;
-  const esds = findChild(init, mp4a.dataStart + 28, mp4a.end, "esds");
+  if (!mp4a) return undefined;
+  const childStart = sampleEntryChildStart(init, mp4a.type, mp4a.dataStart, mp4a.end);
+  if (childStart >= mp4a.end) return undefined;
+  const esds = findChild(init, childStart, mp4a.end, "esds");
   if (!esds || esds.end - esds.dataStart < 12) return undefined;
 
   // Walk MPEG-4 ES_Descriptor tags inside esds payload (skip 4-byte version/flags).

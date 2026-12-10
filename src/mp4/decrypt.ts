@@ -7,7 +7,7 @@
 
 import { Aes128CbcDecrypter } from "../crypto/aes.js";
 import { concat, putU32be, putU64be, u16be, u32be, u64be } from "../util/bytes.js";
-import { Mp4BoxChunker, eachBox, findChild, writeBox, type Box } from "./box.js";
+import { Mp4BoxChunker, eachBox, findChild, sampleEntryChildStart, writeBox, type Box } from "./box.js";
 import type { PlausibilityCheckFn } from "./plausible.js";
 
 const SIMPLE_CONTAINERS = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "mvex", "udta", "wave"]);
@@ -41,26 +41,6 @@ export interface SubsampleRange {
 export interface SencEntry {
   iv: Uint8Array;
   subsamples: SubsampleRange[];
-}
-
-function sampleEntryChildStart(buf: Uint8Array, boxType: string, dataStart: number, end: number): number {
-  const preferred = boxType === "encv" || boxType === "avc1" || boxType === "hvc1" || boxType === "hev1" || boxType === "dvh1" || boxType === "drmi" ? 78 : 28;
-  for (const skip of [preferred, 8]) {
-    const pos = dataStart + skip;
-    if (pos + 8 > end) continue;
-    try {
-      let lastEnd = pos;
-      let count = 0;
-      eachBox(buf, pos, end, (ch) => {
-        lastEnd = ch.end;
-        count++;
-      });
-      if (count > 0 && lastEnd === end) return pos;
-    } catch {
-      // try fallback skip
-    }
-  }
-  return dataStart + preferred;
 }
 
 function decodeTencPayload(buf: Uint8Array, dataStart: number, end: number): TencInfo {

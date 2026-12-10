@@ -21,7 +21,6 @@ import {
 import { openSAPSession, type SAPSession } from "./account/sap.js";
 import {
   ACCOUNT_FLAGS_ENDPOINT,
-  SUBSCRIPTION_STATUS_ENDPOINT,
   classifySessionFailure,
   evaluateSubscriptionStatus,
   formatDispatchFailure,
@@ -35,6 +34,7 @@ import {
 import { listDeviceSlots, removeDeviceSlot, type DeviceSlotList } from "./account/slots.js";
 import { normalizeSong, type CatalogSong } from "./ampapi/client.js";
 import { storefrontCountryCode } from "./ampapi/url.js";
+import { normalizeAndroidUserAgent } from "./fairplay/identity.js";
 import {
   SYNC_TYPE_LEASE,
   SYNC_TYPE_TRACK,
@@ -258,7 +258,9 @@ export class Client {
   }
 
   get userAgent(): string {
-    return this.session.userAgent || deviceProfileUserAgent(this.device);
+    return this.session.userAgent
+      ? normalizeAndroidUserAgent(this.session.userAgent)
+      : deviceProfileUserAgent(this.device);
   }
 
   baseHeaders(): Record<string, string> {
@@ -478,7 +480,7 @@ export class Client {
       };
     }
 
-    for (const ep of [SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT]) {
+    for (const ep of [ACCOUNT_FLAGS_ENDPOINT]) {
       const rawUrl = asStr(bag[ep]);
       if (!rawUrl || !rawUrl.startsWith("https://")) continue;
       let resp: HttpResponse;

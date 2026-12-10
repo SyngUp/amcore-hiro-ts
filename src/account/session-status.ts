@@ -19,7 +19,9 @@ export const SESSION_EXPIRED_CODES = new Set([
 export const NON_EXPIRED_SERVICE_CODES = new Set([
   "3046", // item playback not permitted in current storefront/region
   "3058", // 10-device slot limit reached
+  "3076", // song currently unavailable in current storefront/region
   "3077", // playback asset unavailable for storefront/account
+  "5113", // FairPlay subscription keybag/sbsync refresh refused
   "-29004",
   "-22947",
 ]);

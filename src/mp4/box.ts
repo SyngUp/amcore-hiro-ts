@@ -67,6 +67,61 @@ export function findChild(buf: Uint8Array, start: number, end: number, type: str
 }
 
 /**
+ * Returns true when `buf[start..end]` is partitioned cleanly by one or more
+ * explicit-size child boxes with printable ASCII fourccs (Hiro 83e7622).
+ */
+export function boxesFillExactly(buf: Uint8Array, start: number, end: number): boolean {
+  if (start + 8 > end) return false;
+  let off = start;
+  let count = 0;
+  while (off + 8 <= end) {
+    let size = u32be(buf, off);
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > end) return false;
+      size = Number(u64be(buf, off + 8));
+      header = 16;
+    } else if (size === 0) {
+      return false;
+    }
+    if (size < header || off + size > end) return false;
+    for (let i = 4; i < 8; i++) {
+      const b = buf[off + i]!;
+      if (b < 0x20 || b > 0x7e) return false;
+    }
+    count++;
+    off += size;
+  }
+  return off === end && count > 0;
+}
+
+const VIDEO_SAMPLE_ENTRIES = new Set(["encv", "avc1", "hvc1", "hev1", "dvh1", "drmi"]);
+
+/**
+ * Locates the start of child boxes inside an Audio/VisualSampleEntry,
+ * supporting ISO v0 (28B), QuickTime SoundDescription v1 (44B) and v2 (64B),
+ * VisualSampleEntry (78B), synthetic 8B fixtures, and a scan fallback (Hiro 83e7622).
+ */
+export function sampleEntryChildStart(
+  buf: Uint8Array,
+  boxTypeName: string,
+  dataStart: number,
+  end: number,
+): number {
+  const isVideo = VIDEO_SAMPLE_ENTRIES.has(boxTypeName);
+  const candidates = isVideo ? [78, 8] : [28, 44, 64, 8];
+  for (const skip of candidates) {
+    const pos = dataStart + skip;
+    if (pos + 8 > end) continue;
+    if (boxesFillExactly(buf, pos, end)) return pos;
+  }
+  for (let pos = dataStart + 8; pos + 8 <= end; pos++) {
+    if (boxesFillExactly(buf, pos, end)) return pos;
+  }
+  return dataStart + (isVideo ? 78 : 28);
+}
+
+/**
  * Incremental top-level ISO BMFF box reader for streaming fMP4 decryption.
  * Yields complete top-level boxes as arbitrary network chunks arrive.
  */

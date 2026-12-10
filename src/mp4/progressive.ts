@@ -9,7 +9,7 @@ import {
   type AlacParams,
   type AlacRepairReport,
 } from "./alacfix.js";
-import { eachBox, findChild, readBox, writeBox, type Box } from "./box.js";
+import { eachBox, findChild, readBox, sampleEntryChildStart, writeBox, type Box } from "./box.js";
 import { buildUdtaMetaBox, type MP4TrackTags } from "./tags.js";
 
 export interface OutputSink {
@@ -91,7 +91,7 @@ export function normalizeAlacStsd(stsdRaw: Uint8Array): Uint8Array {
   const stsd = readBox(out, 0, out.length);
   const entry = findChild(out, stsd.dataStart + 8, stsd.end, "alac");
   if (!entry) return out;
-  const childStart = entry.dataStart + 28;
+  const childStart = sampleEntryChildStart(out, entry.type, entry.dataStart, entry.end);
   if (childStart >= entry.end) return out;
 
   let cookie: Uint8Array | null = null;

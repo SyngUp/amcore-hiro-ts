@@ -5,6 +5,7 @@ import {
   buildIdentity,
   guidF2,
   identityFromUsername,
+  normalizeAndroidUserAgent,
 } from "../fairplay/identity.js";
 import { header, headerValues, type HttpClient, type HttpResponse } from "../net/http.js";
 import { plistEncode, type PlistDict } from "../util/plist.js";
@@ -315,7 +316,9 @@ export class StoreAuthClient {
     let retried = false;
     let storefrontSwitched = false;
     let redirects = 0;
-    let provisioned = false;
+    // A client that already carries a valid ADI must never bootstrap via SP:
+    // re-provisioning would overwrite a working device.json (Hiro 5b25dbe).
+    let provisioned = Boolean(this.device?.state?.profile_data);
 
     for (;;) {
       const guid = this.device?.guid || this.device?.store_guid || this.guid;
@@ -425,6 +428,9 @@ export class StoreAuthClient {
       ) {
         this.storefront = nextStorefront;
         storefrontSwitched = true;
+        // Clear any already-consumed 2FA code before retrying on the new
+        // storefront so Apple can accept the session cookies or issue a fresh challenge.
+        code = "";
         continue;
       }
       if (errCode === "-22947" || (!failure && custMsg === "MZFinance.BadLogin.Configurator_message")) {
@@ -516,28 +522,31 @@ export async function provisionAndLogin(
     storefront: device?.storefront || DEFAULT_STOREFRONT,
   });
 
-  // Attach AMD-Action::SP challenge provisioner for both first-boot bootstrap
-  // (default path for new accounts, Hiro 9bc4b00) and existing-profile re-provisioning.
-  authClient.provisioner = async (spim) => {
-    let finishUrl: string | undefined;
-    try {
-      const bag = await authClient.loadBag(opts?.signal);
-      if (typeof bag["amd-finish-provisioning"] === "string") {
-        finishUrl = bag["amd-finish-provisioning"];
+  // Attach AMD-Action::SP challenge provisioner ONLY for genuinely fresh
+  // devices (no ADI yet): an existing provisioned profile must never be
+  // overwritten by an unexpected SP challenge (Hiro 5b25dbe).
+  if (!device) {
+    authClient.provisioner = async (spim) => {
+      let finishUrl: string | undefined;
+      try {
+        const bag = await authClient.loadBag(opts?.signal);
+        if (typeof bag["amd-finish-provisioning"] === "string") {
+          finishUrl = bag["amd-finish-provisioning"];
+        }
+      } catch {
+        // provisionStoreFromChallenge will fetch bag if finishUrl is absent
       }
-    } catch {
-      // provisionStoreFromChallenge will fetch bag if finishUrl is absent
-    }
-    const provisioned = await provisionStoreFromChallenge(http, id, spim, {
-      storefront: device?.storefront || DEFAULT_STOREFRONT,
-      finishUrl,
-      userAgent: authClient.activeUserAgent,
-      signal: opts?.signal,
-    });
-    device = provisioned;
-    opts?.onDeviceReady?.(provisioned);
-    return provisioned;
-  };
+      const provisioned = await provisionStoreFromChallenge(http, id, spim, {
+        storefront: DEFAULT_STOREFRONT,
+        finishUrl,
+        userAgent: authClient.activeUserAgent,
+        signal: opts?.signal,
+      });
+      device = provisioned;
+      opts?.onDeviceReady?.(provisioned);
+      return provisioned;
+    };
+  }
 
   const session = await authClient.login(cleanEmail, password, {
     twoFactorCode: opts?.twoFactorCode,
@@ -557,9 +566,17 @@ export async function provisionAndLogin(
     opts?.onDeviceReady?.(device);
   }
 
-  // Sync resolved storefront back to device profile so exported device.json matches the account region.
-  if (session.storefront && device.storefront !== session.storefront) {
-    device = { ...device, storefront: session.storefront };
+  // Sync resolved storefront (and heal legacy dt!=66 Android UA) back to device profile.
+  const platformLower = (device.platform_name || "").toLowerCase();
+  const isAndroidPlatform = platformLower === "" || platformLower === "store" || platformLower === "android";
+  const fixedUA =
+    device.user_agent && isAndroidPlatform ? normalizeAndroidUserAgent(device.user_agent) : device.user_agent;
+  if ((session.storefront && device.storefront !== session.storefront) || fixedUA !== device.user_agent) {
+    device = {
+      ...device,
+      storefront: session.storefront || device.storefront,
+      ...(fixedUA !== undefined ? { user_agent: fixedUA } : {}),
+    };
   }
   if (!session.machine_id && device.state?.profile_data) {
     session.machine_id = machineIDHeaderFromState(device.state);
