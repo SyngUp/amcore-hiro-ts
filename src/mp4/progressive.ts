@@ -1,7 +1,7 @@
 // Streaming progressive M4A muxer with ALAC 24/192 stsd normalization,
 // optional ALAC terminator repair, iTunes ilst tagging, and faststart support.
 
-import { concat, putU16be, putU32be, putU64be, u16be, u32be, u64be, utf8 } from "../util/bytes.js";
+import { concat, putU16be, putU32be, putU64be, toHex, u16be, u32be, u64be, utf8 } from "../util/bytes.js";
 import { repairAlacPacketsInPlace } from "./alac-conceal.js";
 import {
   createEmptyAlacRepairReport,
@@ -9,8 +9,29 @@ import {
   type AlacParams,
   type AlacRepairReport,
 } from "./alacfix.js";
-import { eachBox, findChild, readBox, sampleEntryChildStart, writeBox, type Box } from "./box.js";
+import {
+  boxHeaderSizeForPayload,
+  eachBox,
+  findChild,
+  readBox,
+  sampleEntryChildStart,
+  writeBox,
+  writeBoxParts,
+  type Box,
+} from "./box.js";
 import { buildUdtaMetaBox, type MP4TrackTags } from "./tags.js";
+
+/**
+ * Trailing `free` box cushion kept right after `moov` in canonical faststart layout
+ * (`ftyp -> moov -> free(16 KiB) -> mdat`), matching AMDL's `faststartFreePaddingBytes`,
+ * so downstream taggers (Apple Music.app, TagLib, Mutagen, Mp3tag, AMDL rewriteLyrics)
+ * can update metadata in-place without shifting `mdat`.
+ */
+export const FASTSTART_FREE_PADDING_BYTES = 16 * 1024;
+export const MIN_MP4_FREE_BOX_BYTES = 8;
+const SBGP_FRAGMENT_INDEX_BASE = 65536;
+const MAX_UINT32 = 0xffffffff;
+const td = new TextDecoder();
 
 export interface OutputSink {
   write(chunk: Uint8Array): Promise<void> | void;
@@ -343,6 +364,447 @@ function encodeEdts(flags: number, entries: ElstEntry[]): Uint8Array {
   return writeBox("edts", writeBox("elst", body));
 }
 
+function buildFreeBox(totalSizeBytes: number): Uint8Array | null {
+  if (totalSizeBytes === 0) return null;
+  if (
+    !Number.isInteger(totalSizeBytes) ||
+    totalSizeBytes < MIN_MP4_FREE_BOX_BYTES ||
+    totalSizeBytes > MAX_UINT32
+  ) {
+    throw new Error(
+      `progressive mux: freePaddingBytes must be 0 or between ${MIN_MP4_FREE_BOX_BYTES} and ${MAX_UINT32}, got ${totalSizeBytes}`,
+    );
+  }
+  return writeBox("free", new Uint8Array(totalSizeBytes - MIN_MP4_FREE_BOX_BYTES));
+}
+
+function normalizeMvhdHeader(m: MvhdInfo): void {
+  if (m.tail.byteLength >= 6) {
+    if (u32be(m.tail, 0) === 0) putU32be(m.tail, 0, 0x00010000);
+    if (u16be(m.tail, 4) === 0) putU16be(m.tail, 4, 0x0100);
+  }
+}
+
+function normalizeTkhdHeader(t: TkhdInfo, isAudio: boolean): void {
+  t.flags = 0x000003; // track_enabled | track_in_movie
+  if (isAudio && t.tail.byteLength >= 14 && u16be(t.tail, 12) === 0) {
+    putU16be(t.tail, 12, 0x0100);
+  }
+}
+
+function validateAndResolveEditList(
+  parsedElst: { flags: number; entries: ElstEntry[] },
+  totalDuration: bigint,
+  inMovieTimescale: number,
+  mdhdTimescale: number,
+  adoptMdhdTimescale: boolean,
+): { movieTimescale: number; movieDuration: bigint; outEdts: Uint8Array } | null {
+  if (parsedElst.entries.length === 0) return null;
+
+  let indefiniteCount = 0;
+  for (const e of parsedElst.entries) {
+    if (e.mediaTime < -1n) {
+      throw new Error("progressive mux: unsupported negative edit list media_time");
+    }
+    if (e.mediaTime === -1n) {
+      if (e.segmentDuration === 0n) {
+        throw new Error("progressive mux: unsupported zero-duration empty edit list entry");
+      }
+      continue;
+    }
+    if (e.mediaRateInt !== 1 || e.mediaRateFrac !== 0) {
+      throw new Error("progressive mux: unsupported non-forward edit list entry");
+    }
+    if (e.segmentDuration === 0n) {
+      indefiniteCount++;
+      if (indefiniteCount > 1) {
+        throw new Error("progressive mux: unsupported multiple indefinite edit list entries");
+      }
+    }
+  }
+
+  let movieTimescale = inMovieTimescale;
+  if (adoptMdhdTimescale && indefiniteCount > 0) {
+    // Adopting mdhd.timescale keeps priming presentation duration exact to the audio sample
+    // instead of quantizing to coarse movie timescales (e.g. 1000 Hz).
+    movieTimescale = mdhdTimescale;
+  }
+
+  let totalEditDur = 0n;
+  const resolved: ElstEntry[] = [];
+  for (const entry of parsedElst.entries) {
+    let segDur = entry.segmentDuration;
+    if (entry.mediaTime >= 0n && segDur === 0n) {
+      if (entry.mediaTime >= totalDuration) {
+        throw new Error(
+          `progressive mux: edit list media_time ${entry.mediaTime} >= media duration ${totalDuration}`,
+        );
+      }
+      segDur = mulDivRound(totalDuration - entry.mediaTime, BigInt(movieTimescale), BigInt(mdhdTimescale));
+      if (segDur === 0n) {
+        throw new Error("progressive mux: edit list presentation duration rounds to zero");
+      }
+    } else if (movieTimescale !== inMovieTimescale) {
+      segDur = mulDivRound(segDur, BigInt(movieTimescale), BigInt(inMovieTimescale));
+    }
+    totalEditDur += segDur;
+    resolved.push({ ...entry, segmentDuration: segDur });
+  }
+
+  return {
+    movieTimescale,
+    movieDuration: totalEditDur,
+    outEdts: encodeEdts(parsedElst.flags, resolved),
+  };
+}
+
+function isEncryptionGroupingType(typ: string): boolean {
+  return typ === "seig" || typ === "seam";
+}
+
+interface ParsedSgpd {
+  version: number;
+  flags: number;
+  groupingType: string;
+  defaultGroupDescriptionIndex: number;
+  entries: Uint8Array[];
+}
+
+interface ParsedSbgp {
+  version: number;
+  flags: number;
+  groupingType: string;
+  groupingTypeParameter: number;
+  sampleCounts: number[];
+  groupIndices: number[];
+}
+
+function parseSgpdBox(buf: Uint8Array, b: Box): ParsedSgpd | null {
+  const p = b.dataStart;
+  if (b.end - p < 12) throw new Error("progressive mux: truncated sgpd box");
+  const version = buf[p]!;
+  const flags = u32be(buf, p) & 0xffffff;
+  const groupingType = td.decode(buf.subarray(p + 4, p + 8));
+  if (isEncryptionGroupingType(groupingType)) return null;
+  if (version < 1) {
+    throw new Error(`progressive mux: unsupported sgpd v${version} for "${groupingType}"`);
+  }
+  let q = p + 8;
+  const defaultLength = u32be(buf, q);
+  q += 4;
+  let defaultGroupDescriptionIndex = 0;
+  if (version >= 2) {
+    if (q + 4 > b.end) throw new Error("progressive mux: truncated sgpd v2 header");
+    defaultGroupDescriptionIndex = u32be(buf, q);
+    q += 4;
+  }
+  if (q + 4 > b.end) throw new Error("progressive mux: truncated sgpd entry_count");
+  const entryCount = u32be(buf, q);
+  q += 4;
+  const entries: Uint8Array[] = [];
+  for (let i = 0; i < entryCount; i++) {
+    let len = defaultLength;
+    if (defaultLength === 0) {
+      if (q + 4 > b.end) throw new Error("progressive mux: truncated sgpd description_length");
+      len = u32be(buf, q);
+      q += 4;
+    }
+    if (q + len > b.end) throw new Error("progressive mux: truncated sgpd entry payload");
+    entries.push(buf.slice(q, q + len));
+    q += len;
+  }
+  return { version, flags, groupingType, defaultGroupDescriptionIndex, entries };
+}
+
+function parseSbgpBox(buf: Uint8Array, b: Box): ParsedSbgp | null {
+  const p = b.dataStart;
+  if (b.end - p < 12) throw new Error("progressive mux: truncated sbgp box");
+  const version = buf[p]!;
+  const flags = u32be(buf, p) & 0xffffff;
+  const groupingType = td.decode(buf.subarray(p + 4, p + 8));
+  if (isEncryptionGroupingType(groupingType)) return null;
+  if (version > 1) {
+    throw new Error(`progressive mux: unsupported sbgp v${version} for "${groupingType}"`);
+  }
+  let q = p + 8;
+  let groupingTypeParameter = 0;
+  if (version === 1) {
+    if (q + 4 > b.end) throw new Error("progressive mux: truncated sbgp v1 parameter");
+    groupingTypeParameter = u32be(buf, q);
+    q += 4;
+  }
+  if (q + 4 > b.end) throw new Error("progressive mux: truncated sbgp entry_count");
+  const entryCount = u32be(buf, q);
+  q += 4;
+  if (q + entryCount * 8 > b.end) throw new Error("progressive mux: truncated sbgp entries");
+  const sampleCounts: number[] = [];
+  const groupIndices: number[] = [];
+  for (let i = 0; i < entryCount; i++) {
+    sampleCounts.push(u32be(buf, q));
+    groupIndices.push(u32be(buf, q + 4));
+    q += 8;
+  }
+  return { version, flags, groupingType, groupingTypeParameter, sampleCounts, groupIndices };
+}
+
+class SampleGroupState {
+  readonly groupingType: string;
+  sgpdVersion: number;
+  sgpdFlags: number;
+  defaultGroupId: number;
+  readonly initEntryCount: number;
+  readonly entries: Uint8Array[] = [];
+  readonly entryKeys = new Map<string, number>();
+
+  hasSbgp = false;
+  sbgpVersion = 0;
+  sbgpFlags = 0;
+  sbgpParam = 0;
+  readonly sampleCounts: number[] = [];
+  readonly groupIndices: number[] = [];
+
+  constructor(
+    groupingType: string,
+    sgpdVersion: number,
+    sgpdFlags: number,
+    defaultGroupId = 0,
+    initEntries: readonly Uint8Array[] = [],
+  ) {
+    this.groupingType = groupingType;
+    this.sgpdVersion = sgpdVersion < 1 ? 1 : sgpdVersion;
+    this.sgpdFlags = sgpdFlags;
+    this.defaultGroupId = defaultGroupId;
+    this.initEntryCount = initEntries.length;
+    for (const entry of initEntries) {
+      const key = toHex(entry);
+      this.entries.push(entry);
+      const idx = this.entries.length;
+      if (!this.entryKeys.has(key)) this.entryKeys.set(key, idx);
+    }
+  }
+
+  internEntry(entry: Uint8Array): number {
+    const key = toHex(entry);
+    const existing = this.entryKeys.get(key);
+    if (existing !== undefined) return existing;
+    this.entries.push(entry);
+    const idx = this.entries.length;
+    this.entryKeys.set(key, idx);
+    return idx;
+  }
+
+  appendRun(count: number, descIndex: number): void {
+    let rem = count;
+    while (rem > 0) {
+      const chunk = Math.min(rem, MAX_UINT32);
+      const n = this.groupIndices.length;
+      if (n > 0 && this.groupIndices[n - 1] === descIndex && this.sampleCounts[n - 1]! + chunk <= MAX_UINT32) {
+        this.sampleCounts[n - 1]! += chunk;
+      } else {
+        this.sampleCounts.push(chunk);
+        this.groupIndices.push(descIndex);
+      }
+      rem -= chunk;
+    }
+  }
+
+  buildSgpd(): Uint8Array | null {
+    if (this.entries.length === 0) return null;
+    const ver = Math.max(1, this.sgpdVersion);
+    const firstLen = this.entries[0]!.byteLength;
+    const uniform = firstLen > 0 && this.entries.every((e) => e.byteLength === firstLen);
+    const headerLen = ver >= 2 ? 20 : 16;
+    let payloadLen = headerLen;
+    for (const e of this.entries) payloadLen += (uniform ? 0 : 4) + e.byteLength;
+    const body = new Uint8Array(payloadLen);
+    putU32be(body, 0, ((ver & 0xff) << 24) | (this.sgpdFlags & 0xffffff));
+    body.set(utf8(this.groupingType), 4);
+    putU32be(body, 8, uniform ? firstLen : 0);
+    let q = 12;
+    if (ver >= 2) {
+      putU32be(body, q, this.defaultGroupId);
+      q += 4;
+    }
+    putU32be(body, q, this.entries.length);
+    q += 4;
+    for (const e of this.entries) {
+      if (!uniform) {
+        putU32be(body, q, e.byteLength);
+        q += 4;
+      }
+      body.set(e, q);
+      q += e.byteLength;
+    }
+    return writeBox("sgpd", body);
+  }
+
+  buildSbgp(): Uint8Array | null {
+    if (!this.hasSbgp || this.sampleCounts.length === 0) return null;
+    const headerLen = this.sbgpVersion === 1 ? 16 : 12;
+    const body = new Uint8Array(headerLen + this.sampleCounts.length * 8);
+    putU32be(body, 0, ((this.sbgpVersion & 0xff) << 24) | (this.sbgpFlags & 0xffffff));
+    body.set(utf8(this.groupingType), 4);
+    let q = 8;
+    if (this.sbgpVersion === 1) {
+      putU32be(body, q, this.sbgpParam);
+      q += 4;
+    }
+    putU32be(body, q, this.sampleCounts.length);
+    q += 4;
+    for (let i = 0; i < this.sampleCounts.length; i++) {
+      putU32be(body, q, this.sampleCounts[i]!);
+      putU32be(body, q + 4, this.groupIndices[i]!);
+      q += 8;
+    }
+    return writeBox("sbgp", body);
+  }
+}
+
+/**
+ * Flattens init `stbl/sgpd` and per-fragment `traf/sgpd` + `traf/sbgp` boxes
+ * (e.g. AAC/HE-AAC `roll` sample groups) into merged progressive `stbl` boxes,
+ * matching AMDL `internal/media/progressive_mux.go`.
+ */
+class SampleGroupCollector {
+  private readonly groups = new Map<string, SampleGroupState>();
+  private readonly order: SampleGroupState[] = [];
+  private readonly passthroughInitSbgps: Uint8Array[] = [];
+
+  initFromStbl(buf: Uint8Array, stbl: Box): void {
+    eachBox(buf, stbl.dataStart, stbl.end, (b) => {
+      if (b.type === "sgpd") {
+        const parsed = parseSgpdBox(buf, b);
+        if (!parsed) return;
+        if (this.groups.has(parsed.groupingType)) {
+          throw new Error(`progressive mux: duplicate init stbl sgpd "${parsed.groupingType}"`);
+        }
+        const st = new SampleGroupState(
+          parsed.groupingType,
+          parsed.version,
+          parsed.flags,
+          parsed.defaultGroupDescriptionIndex,
+          parsed.entries,
+        );
+        this.groups.set(st.groupingType, st);
+        this.order.push(st);
+      } else if (b.type === "sbgp") {
+        const parsed = parseSbgpBox(buf, b);
+        if (!parsed) return;
+        if (parsed.sampleCounts.length > 0) {
+          this.passthroughInitSbgps.push(buf.slice(b.start, b.end));
+        }
+      }
+    });
+  }
+
+  collectFragmentTraf(frag: Uint8Array, traf: Box, priorSamples: number, fragSamples: number): void {
+    const fragSgpds = new Map<string, ParsedSgpd>();
+    const fragSbgps: ParsedSbgp[] = [];
+
+    eachBox(frag, traf.dataStart, traf.end, (b) => {
+      if (b.type === "sgpd") {
+        const parsed = parseSgpdBox(frag, b);
+        if (!parsed) return;
+        if (fragSgpds.has(parsed.groupingType)) {
+          throw new Error(`progressive mux: duplicate fragment sgpd for "${parsed.groupingType}"`);
+        }
+        fragSgpds.set(parsed.groupingType, parsed);
+      } else if (b.type === "sbgp") {
+        const parsed = parseSbgpBox(frag, b);
+        if (!parsed) return;
+        fragSbgps.push(parsed);
+      }
+    });
+
+    const seenInFrag = new Set<string>();
+    for (const sbgp of fragSbgps) {
+      const gt = sbgp.groupingType;
+      if (seenInFrag.has(gt)) {
+        throw new Error(`progressive mux: duplicate fragment sbgp for "${gt}"`);
+      }
+      seenInFrag.add(gt);
+
+      let st = this.groups.get(gt);
+      if (!st) {
+        const fg = fragSgpds.get(gt);
+        st = new SampleGroupState(gt, fg?.version ?? 1, fg?.flags ?? 0, fg?.defaultGroupDescriptionIndex ?? 0);
+        this.groups.set(gt, st);
+        this.order.push(st);
+      }
+      if (!st.hasSbgp) {
+        st.hasSbgp = true;
+        st.sbgpVersion = sbgp.version;
+        st.sbgpFlags = sbgp.flags;
+        st.sbgpParam = sbgp.groupingTypeParameter;
+        if (priorSamples > 0) st.appendRun(priorSamples, 0);
+      } else if (
+        st.sbgpVersion !== sbgp.version ||
+        st.sbgpFlags !== sbgp.flags ||
+        st.sbgpParam !== sbgp.groupingTypeParameter
+      ) {
+        throw new Error(`progressive mux: inconsistent sbgp version/flags for "${gt}"`);
+      }
+
+      let covered = 0;
+      for (let i = 0; i < sbgp.sampleCounts.length; i++) {
+        const cnt = sbgp.sampleCounts[i]!;
+        if (cnt === 0) throw new Error(`progressive mux: zero sample count in sbgp "${gt}"`);
+        const idx = sbgp.groupIndices[i]!;
+        let mapped = 0;
+        if (idx === 0) {
+          mapped = 0;
+        } else if (idx > SBGP_FRAGMENT_INDEX_BASE) {
+          const fg = fragSgpds.get(gt);
+          const localIdx = idx - SBGP_FRAGMENT_INDEX_BASE - 1;
+          if (!fg || localIdx < 0 || localIdx >= fg.entries.length) {
+            throw new Error(
+              `progressive mux: sbgp "${gt}" references missing fragment sgpd entry ${idx - SBGP_FRAGMENT_INDEX_BASE}`,
+            );
+          }
+          mapped = st.internEntry(fg.entries[localIdx]!);
+        } else if (idx === SBGP_FRAGMENT_INDEX_BASE) {
+          throw new Error(`progressive mux: invalid sbgp "${gt}" group description index ${idx}`);
+        } else {
+          if (idx > st.initEntryCount) {
+            throw new Error(
+              `progressive mux: sbgp "${gt}" references init sgpd entry ${idx} of ${st.initEntryCount}`,
+            );
+          }
+          mapped = idx;
+        }
+        st.appendRun(cnt, mapped);
+        covered += cnt;
+      }
+      if (covered > fragSamples) {
+        throw new Error(`progressive mux: sbgp "${gt}" covers ${covered} samples, fragment has ${fragSamples}`);
+      }
+      if (covered < fragSamples) {
+        st.appendRun(fragSamples - covered, 0);
+      }
+    }
+
+    if (fragSamples > 0) {
+      for (const st of this.order) {
+        if (st.hasSbgp && !seenInFrag.has(st.groupingType)) {
+          st.appendRun(fragSamples, 0);
+        }
+      }
+    }
+  }
+
+  buildBoxes(): Uint8Array[] {
+    const out: Uint8Array[] = [];
+    for (const st of this.order) {
+      const sgpd = st.buildSgpd();
+      if (sgpd) out.push(sgpd);
+      const sbgp = st.buildSbgp();
+      if (sbgp) out.push(sbgp);
+    }
+    for (const raw of this.passthroughInitSbgps) out.push(raw);
+    return out;
+  }
+}
+
 function encodeStts(counts: number[], deltas: number[]): Uint8Array {
   const body = new Uint8Array(8 + counts.length * 8);
   putU32be(body, 4, counts.length);
@@ -354,9 +816,8 @@ function encodeStts(counts: number[], deltas: number[]): Uint8Array {
 }
 
 function encodeCtts(counts: number[], offsets: number[]): Uint8Array {
-  const hasNeg = offsets.some((o) => o < 0);
   const body = new Uint8Array(8 + counts.length * 8);
-  if (hasNeg) body[0] = 1;
+  body[0] = 1; // Signed int32 sample_offset (matches AMDL progressive_mux.go CttsBox{Version: 1})
   putU32be(body, 4, counts.length);
   for (let i = 0; i < counts.length; i++) {
     putU32be(body, 8 + i * 8, counts[i]!);
@@ -392,9 +853,9 @@ function encodeStsz(sampleSizes: number[]): Uint8Array {
   return writeBox("stsz", body);
 }
 
-function encodeChunkOffsets(offsets: bigint[], delta = 0n): Uint8Array {
+function encodeChunkOffsets(offsets: bigint[], delta = 0n, forceCo64 = false): Uint8Array {
   const adjusted = offsets.map((o) => o + delta);
-  const use64 = adjusted.some((o) => o > 0xffffffffn);
+  const use64 = forceCo64 || adjusted.some((o) => o > 0xffffffffn);
   if (use64) {
     const body = new Uint8Array(8 + adjusted.length * 8);
     putU32be(body, 4, adjusted.length);
@@ -405,6 +866,22 @@ function encodeChunkOffsets(offsets: bigint[], delta = 0n): Uint8Array {
   putU32be(body, 4, adjusted.length);
   for (let i = 0; i < adjusted.length; i++) putU32be(body, 8 + i * 4, Number(adjusted[i]!));
   return writeBox("stco", body);
+}
+
+function resolveTrunCursor(
+  moofStart: number,
+  mdat: Box,
+  hasBaseDataOffset: boolean,
+  baseDataOffset: bigint,
+  trunDataOffset: number,
+): number {
+  if (hasBaseDataOffset) {
+    const abs = baseDataOffset + BigInt(trunDataOffset);
+    if (abs >= BigInt(mdat.dataStart) && abs <= BigInt(mdat.end)) {
+      return Number(abs);
+    }
+  }
+  return moofStart + trunDataOffset;
 }
 
 function parseTrexDefaults(
@@ -449,6 +926,15 @@ function collectMoofMdatPairs(frag: Uint8Array): Array<{ moof: Box; mdat: Box }>
 export interface ProgressiveMuxOptions {
   /** Place moov before mdat (faststart). Default true. */
   faststart?: boolean;
+  /**
+   * Size in bytes of the trailing `free` box cushion placed right after `moov`
+   * in faststart layout (`ftyp -> moov -> free -> mdat`).
+   * Default: `FASTSTART_FREE_PADDING_BYTES` (16 KiB) when `faststart` is true, `0` when false.
+   * Pass `0` to omit the `free` box, or an integer >= 8.
+   */
+  freePaddingBytes?: number;
+  /** Force 64-bit `co64` chunk offsets instead of 32-bit `stco`. Default false. */
+  forceCo64?: boolean;
   /** Inspect & repair ALAC packet terminators in-place. Default true. */
   repairAlac?: boolean;
   /** Conceal upstream-damaged ALAC escape frames via bilateral VAR(16)/AR(24). Default true. */
@@ -463,8 +949,9 @@ export interface ProgressiveMuxResult {
 
 /**
  * Flattens a decrypted init segment + decrypted fMP4 fragments (including multi-moof segments)
- * into a standard progressive M4A with iTunes metadata (ilst/covr/©lyr), ALAC 24/192 stsd
- * normalization, optional ALAC terminator repair & escape-frame concealment, and faststart.
+ * into a standard progressive M4A aligned with AMDL (`ftyp -> moov -> free(16 KiB) -> mdat`),
+ * with iTunes metadata (`ilst/covr/©lyr/cnID`), `moov/udta` & `trak/udta` (`ludt`) preservation,
+ * fragment `sgpd/sbgp` (`roll`) flattening, ALAC 24/192 `stsd` normalization, and optional ALAC repair.
  */
 export function muxProgressiveM4A(
   cleanInit: Uint8Array,
@@ -475,15 +962,19 @@ export function muxProgressiveM4A(
   const faststart = opts.faststart ?? true;
   const repairAlac = opts.repairAlac ?? true;
   const concealAlacEscape = opts.concealAlacEscape ?? true;
+  const forceCo64 = opts.forceCo64 ?? false;
+  const freePaddingBytes = opts.freePaddingBytes ?? (faststart ? FASTSTART_FREE_PADDING_BYTES : 0);
 
   const moovBox = findChild(cleanInit, 0, cleanInit.length, "moov");
   if (!moovBox) throw new Error("progressive mux: init missing moov");
   const mvhdBox = findChild(cleanInit, moovBox.dataStart, moovBox.end, "mvhd");
   const trakBox = findChild(cleanInit, moovBox.dataStart, moovBox.end, "trak");
+  const existingMoovUdtaBox = findChild(cleanInit, moovBox.dataStart, moovBox.end, "udta");
   if (!mvhdBox || !trakBox) throw new Error("progressive mux: init missing mvhd/trak");
   const tkhdBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "tkhd");
   const edtsBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "edts");
   const mdiaBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "mdia");
+  const trakUdtaBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "udta");
   if (!tkhdBox || !mdiaBox) throw new Error("progressive mux: init missing tkhd/mdia");
   const mdhdBox = findChild(cleanInit, mdiaBox.dataStart, mdiaBox.end, "mdhd");
   const hdlrBox = findChild(cleanInit, mdiaBox.dataStart, mdiaBox.end, "hdlr");
@@ -496,13 +987,15 @@ export function muxProgressiveM4A(
   const stsdBox = findChild(cleanInit, stblBox.dataStart, stblBox.end, "stsd");
   if (!stsdBox) throw new Error("progressive mux: init missing stsd");
 
+  const sampleGroups = new SampleGroupCollector();
+  sampleGroups.initFromStbl(cleanInit, stblBox);
+
   const alacParams: AlacParams | null = repairAlac ? extractAlacParamsFromInit(cleanInit) : null;
   const alacPacketViews: Uint8Array[] = [];
 
   const trexDefaults = parseTrexDefaults(cleanInit, moovBox);
   const ftyp = buildFtypBox("M4A ");
-  const freeBox = writeBox("free", new Uint8Array(0));
-  const baseMdatStart = BigInt(ftyp.byteLength + freeBox.byteLength + 8);
+  const freeBox = buildFreeBox(freePaddingBytes);
 
   const mdatChunks: Uint8Array[] = [];
   let mdatWritten = 0n;
@@ -512,7 +1005,7 @@ export function muxProgressiveM4A(
   let hasCtts = false;
   const cttsCounts: number[] = [];
   const cttsOffsets: number[] = [];
-  const chunkOffsets: bigint[] = [];
+  const chunkRelOffsets: bigint[] = [];
   const chunkSampleCounts: number[] = [];
   let totalDuration = 0n;
 
@@ -539,14 +1032,21 @@ export function muxProgressiveM4A(
       const traf = findChild(frag, moof.dataStart, moof.end, "traf");
       if (!traf) continue;
 
+      const priorSamples = sampleSizes.length;
       const tfhd = findChild(frag, traf.dataStart, traf.end, "tfhd");
+      let hasBaseDataOffset = false;
+      let baseDataOffset = 0n;
       let defDur = trexDefaults.defaultDuration;
       let defSize = trexDefaults.defaultSize;
       if (tfhd) {
         const p = tfhd.dataStart;
         const flags = u32be(frag, p) & 0xffffff;
         let q = p + 8;
-        if (flags & 0x000001) q += 8;
+        if (flags & 0x000001) {
+          hasBaseDataOffset = true;
+          baseDataOffset = u64be(frag, q);
+          q += 8;
+        }
         if (flags & 0x000002) q += 4;
         if (flags & 0x000008) {
           defDur = u32be(frag, q);
@@ -571,7 +1071,7 @@ export function muxProgressiveM4A(
         const count = u32be(frag, p + 4);
         let q = p + 8;
         if (flags & 0x000001) {
-          cursor = moof.start + i32be(frag, q);
+          cursor = resolveTrunCursor(moof.start, mdat, hasBaseDataOffset, baseDataOffset, i32be(frag, q));
           q += 4;
         }
         if (flags & 0x000004) q += 4;
@@ -622,8 +1122,10 @@ export function muxProgressiveM4A(
         fragSampleCount += count;
       }
 
+      sampleGroups.collectFragmentTraf(frag, traf, priorSamples, fragSampleCount);
+
       if (fragSampleCount > 0) {
-        chunkOffsets.push(baseMdatStart + mdatWritten);
+        chunkRelOffsets.push(mdatWritten);
         chunkSampleCounts.push(fragSampleCount);
         for (const part of fragPayloadParts) mdatChunks.push(part);
         mdatWritten += BigInt(fragDataBytes);
@@ -643,7 +1145,8 @@ export function muxProgressiveM4A(
     repairedAlacPackets = alacRepairReport.patchedPackets;
   }
 
-  const mdatBox = writeBox("mdat", concat(...mdatChunks));
+  const mdatHeaderSize = boxHeaderSizeForPayload(mdatWritten);
+  const mdatBox = writeBoxParts("mdat", mdatChunks);
 
   const mvhd = parseMvhd(cleanInit, mvhdBox);
   const tkhd = parseTkhd(cleanInit, tkhdBox);
@@ -657,41 +1160,30 @@ export function muxProgressiveM4A(
     const elstBox = findChild(cleanInit, edtsBox.dataStart, edtsBox.end, "elst");
     if (elstBox) {
       const parsedElst = parseElst(cleanInit, elstBox);
-      if (parsedElst.entries.length > 0) {
-        const hasIndefinite = parsedElst.entries.some((e) => e.mediaTime >= 0n && e.segmentDuration === 0n);
-        if (hasIndefinite) movieTimescale = mdhd.timescale;
-        let totalEditDur = 0n;
-        const resolved = parsedElst.entries.map((entry) => {
-          let segDur = entry.segmentDuration;
-          if (entry.mediaTime >= 0n && segDur === 0n) {
-            segDur = mulDivRound(totalDuration - entry.mediaTime, BigInt(movieTimescale), BigInt(mdhd.timescale));
-          } else if (movieTimescale !== inMovieTimescale) {
-            segDur = mulDivRound(segDur, BigInt(movieTimescale), BigInt(inMovieTimescale));
-          }
-          totalEditDur += segDur;
-          return { ...entry, segmentDuration: segDur };
-        });
-        movieDuration = totalEditDur;
-        outEdts = encodeEdts(parsedElst.flags, resolved);
+      const resolved = validateAndResolveEditList(
+        parsedElst,
+        totalDuration,
+        inMovieTimescale,
+        mdhd.timescale,
+        true,
+      );
+      if (resolved) {
+        movieTimescale = resolved.movieTimescale;
+        movieDuration = resolved.movieDuration;
+        outEdts = resolved.outEdts;
       }
     }
   }
 
   mvhd.timescale = movieTimescale;
   mvhd.duration = movieDuration;
+  normalizeMvhdHeader(mvhd);
   if (mvhd.nextTrackId <= tkhd.trackId) mvhd.nextTrackId = tkhd.trackId + 1;
   tkhd.duration = movieDuration;
+  normalizeTkhdHeader(tkhd, true);
   mdhd.duration = totalDuration;
 
-  const preservedGroupBoxes: Uint8Array[] = [];
-  const td = new TextDecoder();
-  eachBox(cleanInit, stblBox.dataStart, stblBox.end, (b) => {
-    if ((b.type === "sgpd" || b.type === "sbgp") && b.end - b.dataStart >= 8) {
-      const grp = td.decode(cleanInit.subarray(b.dataStart + 4, b.dataStart + 8));
-      if (grp !== "seig" && grp !== "seam") preservedGroupBoxes.push(cleanInit.slice(b.start, b.end));
-    }
-  });
-
+  const groupBoxes = sampleGroups.buildBoxes();
   const stsd = normalizeAlacStsd(cleanInit.slice(stsdBox.start, stsdBox.end));
   const stts = encodeStts(sttsCounts, sttsDeltas);
   const ctts = hasCtts ? encodeCtts(cttsCounts, cttsOffsets) : null;
@@ -708,9 +1200,13 @@ export function muxProgressiveM4A(
         ),
       );
   const hdlrRaw = cleanInit.slice(hdlrBox.start, hdlrBox.end);
-  const udta = buildUdtaMetaBox(tags);
+  const trakUdtaRaw = trakUdtaBox ? cleanInit.slice(trakUdtaBox.start, trakUdtaBox.end) : null;
+  const existingMoovUdta = existingMoovUdtaBox
+    ? cleanInit.slice(existingMoovUdtaBox.start, existingMoovUdtaBox.end)
+    : undefined;
+  const udta = buildUdtaMetaBox(tags, existingMoovUdta);
 
-  const buildMoov = (offsetDelta: bigint): Uint8Array => {
+  const buildMoov = (mdatDataOffset: bigint): Uint8Array => {
     const stbl = writeBox(
       "stbl",
       concat(
@@ -719,35 +1215,42 @@ export function muxProgressiveM4A(
         ...(ctts ? [ctts] : []),
         stsc,
         stsz,
-        encodeChunkOffsets(chunkOffsets, offsetDelta),
-        ...preservedGroupBoxes,
+        encodeChunkOffsets(chunkRelOffsets, mdatDataOffset, forceCo64),
+        ...groupBoxes,
       ),
     );
     const minf = writeBox("minf", concat(smhd, dinf, stbl));
     const mdia = writeBox("mdia", concat(encodeMdhd(mdhd), hdlrRaw, minf));
-    const trak = writeBox("trak", concat(encodeTkhd(tkhd), ...(outEdts ? [outEdts] : []), mdia));
+    const trak = writeBox(
+      "trak",
+      concat(encodeTkhd(tkhd), ...(outEdts ? [outEdts] : []), mdia, ...(trakUdtaRaw ? [trakUdtaRaw] : [])),
+    );
     return writeBox("moov", concat(encodeMvhd(mvhd), trak, udta));
   };
 
+  const baseMdatStart = BigInt(ftyp.byteLength + (freeBox?.byteLength ?? 0) + mdatHeaderSize);
+
   if (!faststart) {
     return {
-      data: concat(ftyp, freeBox, mdatBox, buildMoov(0n)),
+      data: concat(ftyp, ...(freeBox ? [freeBox] : []), mdatBox, buildMoov(baseMdatStart)),
       repairedAlacPackets,
       alacRepairReport,
     };
   }
 
-  // Faststart: moov sits immediately after ftyp (before free+mdat), so chunk offsets shift by moov.byteLength.
-  let moov = buildMoov(0n);
-  let shift = BigInt(moov.byteLength);
-  moov = buildMoov(shift);
-  if (BigInt(moov.byteLength) !== shift) {
-    // Re-adjust once if stco promoted to co64 due to offset shift.
-    shift = BigInt(moov.byteLength);
-    moov = buildMoov(shift);
+  // Faststart: moov sits immediately after ftyp (before free? + mdat), so chunk offsets shift by moov.byteLength.
+  let moov = buildMoov(baseMdatStart);
+  for (let iter = 0; iter < 16; iter++) {
+    const shift = BigInt(moov.byteLength);
+    const next = buildMoov(baseMdatStart + shift);
+    if (next.byteLength === moov.byteLength) {
+      moov = next;
+      break;
+    }
+    moov = next;
   }
   return {
-    data: concat(ftyp, moov, freeBox, mdatBox),
+    data: concat(ftyp, moov, ...(freeBox ? [freeBox] : []), mdatBox),
     repairedAlacPackets,
     alacRepairReport,
   };
@@ -762,7 +1265,7 @@ export interface ProgressiveTrackInput {
 
 /**
  * Pure-TS multi-track progressive MP4 defragmenter (supports video + audio Music Videos
- * with `vmhd`/`smhd`, `stss` sync samples, `ctts`, `elst`, faststart, and iTunes tags).
+ * with `vmhd`/`smhd`, `stss` sync samples, `ctts`, `elst`, sample groups, faststart, and iTunes tags).
  */
 export function muxProgressiveMP4(
   tracks: ProgressiveTrackInput[],
@@ -773,16 +1276,18 @@ export function muxProgressiveMP4(
   const faststart = opts.faststart ?? true;
   const repairAlac = opts.repairAlac ?? true;
   const concealAlacEscape = opts.concealAlacEscape ?? true;
+  const forceCo64 = opts.forceCo64 ?? false;
+  const freePaddingBytes = opts.freePaddingBytes ?? (faststart ? FASTSTART_FREE_PADDING_BYTES : 0);
 
   const firstMoov = findChild(tracks[0]!.cleanInit, 0, tracks[0]!.cleanInit.byteLength, "moov");
   const firstMvhd = firstMoov ? findChild(tracks[0]!.cleanInit, firstMoov.dataStart, firstMoov.end, "mvhd") : null;
   if (!firstMoov || !firstMvhd) throw new Error("progressive mp4 mux: first track missing moov/mvhd");
+  const existingMoovUdtaBox = findChild(tracks[0]!.cleanInit, firstMoov.dataStart, firstMoov.end, "udta");
   const mvhd = parseMvhd(tracks[0]!.cleanInit, firstMvhd);
   const movieTimescale = mvhd.timescale || 1000;
 
   const ftyp = buildFtypBox("mp42");
-  const freeBox = writeBox("free", new Uint8Array(0));
-  const baseMdatStart = BigInt(ftyp.byteLength + freeBox.byteLength + 8);
+  const freeBox = buildFreeBox(freePaddingBytes);
   const mdatChunks: Uint8Array[] = [];
   let mdatWritten = 0n;
 
@@ -798,16 +1303,16 @@ export function muxProgressiveMP4(
     stss: Uint8Array | null;
     stsc: Uint8Array;
     stsz: Uint8Array;
-    chunkOffsets: bigint[];
+    chunkRelOffsets: bigint[];
     outEdts: Uint8Array | null;
-    preservedGroupBoxes: Uint8Array[];
+    trakUdtaRaw: Uint8Array | null;
+    groupBoxes: Uint8Array[];
   }
 
   const builtTracks: BuiltTrack[] = [];
   let maxMovieDur = 0n;
   let repairedAlacPackets = 0;
   let alacRepairReport: AlacRepairReport | undefined;
-  const td = new TextDecoder();
 
   for (let tIdx = 0; tIdx < tracks.length; tIdx++) {
     const input = tracks[tIdx]!;
@@ -819,6 +1324,7 @@ export function muxProgressiveMP4(
     const tkhdBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "tkhd");
     const edtsBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "edts");
     const mdiaBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "mdia");
+    const trakUdtaBox = findChild(cleanInit, trakBox.dataStart, trakBox.end, "udta");
     if (!tkhdBox || !mdiaBox) throw new Error(`progressive mp4 mux: track ${tIdx + 1} missing tkhd/mdia`);
     const mdhdBox = findChild(cleanInit, mdiaBox.dataStart, mdiaBox.end, "mdhd");
     const hdlrBox = findChild(cleanInit, mdiaBox.dataStart, mdiaBox.end, "hdlr");
@@ -828,11 +1334,15 @@ export function muxProgressiveMP4(
     const stsdBox = stblBox ? findChild(cleanInit, stblBox.dataStart, stblBox.end, "stsd") : null;
     if (!stblBox || !stsdBox) throw new Error(`progressive mp4 mux: track ${tIdx + 1} missing stbl/stsd`);
 
+    const sampleGroups = new SampleGroupCollector();
+    sampleGroups.initFromStbl(cleanInit, stblBox);
+
     const handlerType =
       hdlrBox.end - hdlrBox.dataStart >= 12
         ? td.decode(cleanInit.subarray(hdlrBox.dataStart + 8, hdlrBox.dataStart + 12))
         : "soun";
     const isVideo = handlerType === "vide";
+    const isAudio = handlerType === "soun";
     const vmhdBox = findChild(cleanInit, minfBox.dataStart, minfBox.end, "vmhd");
     const smhdBox = findChild(cleanInit, minfBox.dataStart, minfBox.end, "smhd");
     const nmhdBox = findChild(cleanInit, minfBox.dataStart, minfBox.end, "nmhd");
@@ -866,7 +1376,7 @@ export function muxProgressiveMP4(
     const cttsCounts: number[] = [];
     const cttsOffsets: number[] = [];
     const syncSamples: number[] = [];
-    const chunkOffsets: bigint[] = [];
+    const chunkRelOffsets: bigint[] = [];
     const chunkSampleCounts: number[] = [];
     let totalDuration = 0n;
 
@@ -893,7 +1403,10 @@ export function muxProgressiveMP4(
         const traf = findChild(frag, moof.dataStart, moof.end, "traf");
         if (!traf) continue;
 
+        const priorSamples = sampleSizes.length;
         const tfhd = findChild(frag, traf.dataStart, traf.end, "tfhd");
+        let hasBaseDataOffset = false;
+        let baseDataOffset = 0n;
         let defDur = trexDefaults.defaultDuration;
         let defSize = trexDefaults.defaultSize;
         let defFlags = trexDefaults.defaultFlags;
@@ -901,7 +1414,11 @@ export function muxProgressiveMP4(
           const p = tfhd.dataStart;
           const flags = u32be(frag, p) & 0xffffff;
           let q = p + 8;
-          if (flags & 0x000001) q += 8;
+          if (flags & 0x000001) {
+            hasBaseDataOffset = true;
+            baseDataOffset = u64be(frag, q);
+            q += 8;
+          }
           if (flags & 0x000002) q += 4;
           if (flags & 0x000008) {
             defDur = u32be(frag, q);
@@ -930,7 +1447,7 @@ export function muxProgressiveMP4(
           const count = u32be(frag, p + 4);
           let q = p + 8;
           if (flags & 0x000001) {
-            cursor = moof.start + i32be(frag, q);
+            cursor = resolveTrunCursor(moof.start, mdat, hasBaseDataOffset, baseDataOffset, i32be(frag, q));
             q += 4;
           }
           let firstSampleFlags = defFlags;
@@ -996,8 +1513,10 @@ export function muxProgressiveMP4(
           fragSampleCount += count;
         }
 
+        sampleGroups.collectFragmentTraf(frag, traf, priorSamples, fragSampleCount);
+
         if (fragSampleCount > 0) {
-          chunkOffsets.push(baseMdatStart + mdatWritten);
+          chunkRelOffsets.push(mdatWritten);
           chunkSampleCounts.push(fragSampleCount);
           for (const part of fragPayloadParts) mdatChunks.push(part);
           mdatWritten += BigInt(fragDataBytes);
@@ -1027,36 +1546,35 @@ export function muxProgressiveMP4(
       const elstBox = findChild(cleanInit, edtsBox.dataStart, edtsBox.end, "elst");
       if (elstBox) {
         const parsedElst = parseElst(cleanInit, elstBox);
-        if (parsedElst.entries.length > 0) {
-          const trackMvhd = findChild(cleanInit, moovBox.dataStart, moovBox.end, "mvhd");
-          const inTs = trackMvhd ? parseMvhd(cleanInit, trackMvhd).timescale || mdhd.timescale : movieTimescale;
-          let sum = 0n;
-          const resolved = parsedElst.entries.map((entry) => {
-            let segDur = entry.segmentDuration;
-            if (entry.mediaTime >= 0n && segDur === 0n) {
-              segDur = mulDivRound(totalDuration - entry.mediaTime, BigInt(movieTimescale), BigInt(mdhd.timescale));
-            } else if (movieTimescale !== inTs) {
-              segDur = mulDivRound(segDur, BigInt(movieTimescale), BigInt(inTs));
-            }
-            sum += segDur;
-            return { ...entry, segmentDuration: segDur };
-          });
-          trackMovieDur = sum;
-          outEdts = encodeEdts(parsedElst.flags, resolved);
+        const trackMvhd = findChild(cleanInit, moovBox.dataStart, moovBox.end, "mvhd");
+        const inTs = trackMvhd ? parseMvhd(cleanInit, trackMvhd).timescale || mdhd.timescale : movieTimescale;
+        const resolved = validateAndResolveEditList(parsedElst, totalDuration, inTs, mdhd.timescale, false);
+        if (resolved) {
+          trackMovieDur = mulDivRound(resolved.movieDuration, BigInt(movieTimescale), BigInt(resolved.movieTimescale));
+          // Re-scale elst entries to shared movieTimescale if needed.
+          if (resolved.movieTimescale !== movieTimescale) {
+            const rescaled = parsedElst.entries.map((entry) => {
+              let segDur = entry.segmentDuration;
+              if (entry.mediaTime >= 0n && segDur === 0n) {
+                segDur = mulDivRound(totalDuration - entry.mediaTime, BigInt(movieTimescale), BigInt(mdhd.timescale));
+              } else {
+                segDur = mulDivRound(segDur, BigInt(movieTimescale), BigInt(inTs));
+              }
+              return { ...entry, segmentDuration: segDur };
+            });
+            trackMovieDur = rescaled.reduce((acc, e) => acc + e.segmentDuration, 0n);
+            outEdts = encodeEdts(parsedElst.flags, rescaled);
+          } else {
+            outEdts = resolved.outEdts;
+          }
         }
       }
     }
     tkhd.duration = trackMovieDur;
+    normalizeTkhdHeader(tkhd, isAudio);
     if (trackMovieDur > maxMovieDur) maxMovieDur = trackMovieDur;
 
-    const preservedGroupBoxes: Uint8Array[] = [];
-    eachBox(cleanInit, stblBox.dataStart, stblBox.end, (b) => {
-      if ((b.type === "sgpd" || b.type === "sbgp") && b.end - b.dataStart >= 8) {
-        const grp = td.decode(cleanInit.subarray(b.dataStart + 4, b.dataStart + 8));
-        if (grp !== "seig" && grp !== "seam") preservedGroupBoxes.push(cleanInit.slice(b.start, b.end));
-      }
-    });
-
+    const groupBoxes = sampleGroups.buildBoxes();
     const stsd = isVideo
       ? cleanInit.slice(stsdBox.start, stsdBox.end)
       : normalizeAlacStsd(cleanInit.slice(stsdBox.start, stsdBox.end));
@@ -1073,20 +1591,26 @@ export function muxProgressiveMP4(
       stss: isVideo && syncSamples.length > 0 && syncSamples.length < sampleSizes.length ? encodeStss(syncSamples) : null,
       stsc: encodeStsc(chunkSampleCounts),
       stsz: encodeStsz(sampleSizes),
-      chunkOffsets,
+      chunkRelOffsets,
       outEdts,
-      preservedGroupBoxes,
+      trakUdtaRaw: trakUdtaBox ? cleanInit.slice(trakUdtaBox.start, trakUdtaBox.end) : null,
+      groupBoxes,
     });
   }
 
   mvhd.timescale = movieTimescale;
   mvhd.duration = maxMovieDur;
+  normalizeMvhdHeader(mvhd);
   mvhd.nextTrackId = Math.max(...builtTracks.map((t) => t.tkhd.trackId)) + 1;
 
-  const mdatBox = writeBox("mdat", concat(...mdatChunks));
-  const udta = tags ? buildUdtaMetaBox(tags) : null;
+  const mdatHeaderSize = boxHeaderSizeForPayload(mdatWritten);
+  const mdatBox = writeBoxParts("mdat", mdatChunks);
+  const existingMoovUdta = existingMoovUdtaBox
+    ? tracks[0]!.cleanInit.slice(existingMoovUdtaBox.start, existingMoovUdtaBox.end)
+    : undefined;
+  const udta = tags ? buildUdtaMetaBox(tags, existingMoovUdta) : existingMoovUdta ?? null;
 
-  const buildMoov = (offsetDelta: bigint): Uint8Array => {
+  const buildMoov = (mdatDataOffset: bigint): Uint8Array => {
     const traks = builtTracks.map((bt) => {
       const stbl = writeBox(
         "stbl",
@@ -1097,34 +1621,42 @@ export function muxProgressiveMP4(
           ...(bt.stss ? [bt.stss] : []),
           bt.stsc,
           bt.stsz,
-          encodeChunkOffsets(bt.chunkOffsets, offsetDelta),
-          ...bt.preservedGroupBoxes,
+          encodeChunkOffsets(bt.chunkRelOffsets, mdatDataOffset, forceCo64),
+          ...bt.groupBoxes,
         ),
       );
       const minf = writeBox("minf", concat(bt.mediaHeaderBox, bt.dinf, stbl));
       const mdia = writeBox("mdia", concat(encodeMdhd(bt.mdhd), bt.hdlrRaw, minf));
-      return writeBox("trak", concat(encodeTkhd(bt.tkhd), ...(bt.outEdts ? [bt.outEdts] : []), mdia));
+      return writeBox(
+        "trak",
+        concat(encodeTkhd(bt.tkhd), ...(bt.outEdts ? [bt.outEdts] : []), mdia, ...(bt.trakUdtaRaw ? [bt.trakUdtaRaw] : [])),
+      );
     });
     return writeBox("moov", concat(encodeMvhd(mvhd), ...traks, ...(udta ? [udta] : [])));
   };
 
+  const baseMdatStart = BigInt(ftyp.byteLength + (freeBox?.byteLength ?? 0) + mdatHeaderSize);
+
   if (!faststart) {
     return {
-      data: concat(ftyp, freeBox, mdatBox, buildMoov(0n)),
+      data: concat(ftyp, ...(freeBox ? [freeBox] : []), mdatBox, buildMoov(baseMdatStart)),
       repairedAlacPackets,
       alacRepairReport,
     };
   }
 
-  let moov = buildMoov(0n);
-  let shift = BigInt(moov.byteLength);
-  moov = buildMoov(shift);
-  if (BigInt(moov.byteLength) !== shift) {
-    shift = BigInt(moov.byteLength);
-    moov = buildMoov(shift);
+  let moov = buildMoov(baseMdatStart);
+  for (let iter = 0; iter < 16; iter++) {
+    const shift = BigInt(moov.byteLength);
+    const next = buildMoov(baseMdatStart + shift);
+    if (next.byteLength === moov.byteLength) {
+      moov = next;
+      break;
+    }
+    moov = next;
   }
   return {
-    data: concat(ftyp, moov, freeBox, mdatBox),
+    data: concat(ftyp, moov, ...(freeBox ? [freeBox] : []), mdatBox),
     repairedAlacPackets,
     alacRepairReport,
   };

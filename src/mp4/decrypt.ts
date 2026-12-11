@@ -6,9 +6,29 @@
 // plus tfdt timestamp rebasing for continuous live radio CMAF streams.
 
 import { Aes128CbcDecrypter } from "../crypto/aes.js";
-import { concat, putU32be, putU64be, u16be, u32be, u64be } from "../util/bytes.js";
+import { concat, putU16be, putU32be, putU64be, u16be, u32be, u64be } from "../util/bytes.js";
 import { Mp4BoxChunker, eachBox, findChild, sampleEntryChildStart, writeBox, type Box } from "./box.js";
 import type { PlausibilityCheckFn } from "./plausible.js";
+
+/** Apple's standard AAC encoder priming delay in samples (matches amcore-hiro-go/mp4). */
+export const AAC_PRIMING_SAMPLES = 2112;
+
+export interface InitDefaults {
+  trackId: number;
+  timescale: number;
+  codec: string;
+  defaultSampleDescIndex: number;
+  defaultSampleDuration: number;
+  defaultSampleSize: number;
+  defaultSampleFlags: number;
+}
+
+export interface TransformInitOptions {
+  /** When > 0, patches mdhd, mvhd, and tkhd durations (supports both v0 and v1 boxes). */
+  durationSeconds?: number;
+  /** When > 0, inserts or replaces an edts/elst box skipping leading priming samples (e.g. 2112 for AAC). */
+  primingSamples?: number;
+}
 
 const SIMPLE_CONTAINERS = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "mvex", "udta", "wave"]);
 const REMOVE_EVERYWHERE = new Set(["pssh"]);
@@ -330,19 +350,113 @@ function transformBox(buf: Uint8Array, b: Box): Uint8Array | null {
   return buf.slice(b.start, b.end);
 }
 
+/**
+ * Inspects an init segment prior to stripping/collapsing and returns its track ID,
+ * timescale, plaintext codec (resolved via sinf/frma if encrypted), and pre-collapse
+ * trex defaults (including `defaultSampleDescIndex`).
+ */
+export function inspectInitDefaults(init: Uint8Array): InitDefaults {
+  const out: InitDefaults = {
+    trackId: 1,
+    timescale: 0,
+    codec: "",
+    defaultSampleDescIndex: 1,
+    defaultSampleDuration: 0,
+    defaultSampleSize: 0,
+    defaultSampleFlags: 0,
+  };
+  const moov = findChild(init, 0, init.byteLength, "moov");
+  if (!moov) return out;
+  const trak = findChild(init, moov.dataStart, moov.end, "trak");
+  if (trak) {
+    const tkhd = findChild(init, trak.dataStart, trak.end, "tkhd");
+    if (tkhd && tkhd.end - tkhd.dataStart >= 16) {
+      const ver = init[tkhd.dataStart]!;
+      const off = tkhd.dataStart + (ver === 1 ? 20 : 12);
+      if (off + 4 <= tkhd.end) out.trackId = u32be(init, off) || 1;
+    }
+    const mdia = findChild(init, trak.dataStart, trak.end, "mdia");
+    if (mdia) {
+      const mdhd = findChild(init, mdia.dataStart, mdia.end, "mdhd");
+      if (mdhd && mdhd.end - mdhd.dataStart >= 16) {
+        const ver = init[mdhd.dataStart]!;
+        const off = mdhd.dataStart + (ver === 1 ? 20 : 12);
+        if (off + 4 <= mdhd.end) out.timescale = u32be(init, off);
+      }
+      const minf = findChild(init, mdia.dataStart, mdia.end, "minf");
+      const stbl = minf ? findChild(init, minf.dataStart, minf.end, "stbl") : null;
+      const stsd = stbl ? findChild(init, stbl.dataStart, stbl.end, "stsd") : null;
+      if (stsd && stsd.end - stsd.dataStart >= 8) {
+        let firstEntry: Box | null = null;
+        eachBox(init, stsd.dataStart + 8, stsd.end, (e) => {
+          if (!firstEntry) firstEntry = e;
+        });
+        if (firstEntry) {
+          const fe = firstEntry as Box;
+          if (ENCRYPTED_SAMPLE_ENTRIES.has(fe.type)) {
+            const childStart = sampleEntryChildStart(init, fe.type, fe.dataStart, fe.end);
+            const sinf = childStart < fe.end ? findChild(init, childStart, fe.end, "sinf") : null;
+            out.codec = sinf
+              ? extractFrma(init, sinf, SAMPLE_ENTRY_FALLBACK_ALIAS[fe.type] ?? "alac")
+              : SAMPLE_ENTRY_FALLBACK_ALIAS[fe.type] ?? "alac";
+          } else {
+            out.codec = fe.type;
+          }
+        }
+      }
+    }
+  }
+  const mvex = findChild(init, moov.dataStart, moov.end, "mvex");
+  if (mvex) {
+    let matchedTrex: Box | null = null;
+    let firstTrex: Box | null = null;
+    eachBox(init, mvex.dataStart, mvex.end, (c) => {
+      if (c.type !== "trex" || c.end - c.dataStart < 24) return;
+      if (!firstTrex) firstTrex = c;
+      if (u32be(init, c.dataStart + 4) === out.trackId) matchedTrex = c;
+    });
+    const trex = (matchedTrex ?? firstTrex) as Box | null;
+    if (trex) {
+      const sdi = u32be(init, trex.dataStart + 8);
+      if (sdi > 0) out.defaultSampleDescIndex = sdi;
+      out.defaultSampleDuration = u32be(init, trex.dataStart + 12);
+      out.defaultSampleSize = u32be(init, trex.dataStart + 16);
+      out.defaultSampleFlags = u32be(init, trex.dataStart + 20);
+    }
+  }
+  return out;
+}
+
 function patchDurations(out: Uint8Array, seconds: number): void {
   if (!(seconds > 0)) return;
   let movieTimescale = 0;
   const walk = (start: number, end: number): void => {
     eachBox(out, start, end, (b) => {
-      if (b.type === "mvhd" && out[b.dataStart] === 0) {
-        movieTimescale = u32be(out, b.dataStart + 12);
-        putU32be(out, b.dataStart + 16, Math.round(seconds * movieTimescale));
-      } else if (b.type === "mdhd" && out[b.dataStart] === 0) {
-        const ts = u32be(out, b.dataStart + 12);
-        putU32be(out, b.dataStart + 16, Math.round(seconds * ts));
-      } else if (b.type === "tkhd" && out[b.dataStart] === 0 && movieTimescale) {
-        putU32be(out, b.dataStart + 20, Math.round(seconds * movieTimescale));
+      if (b.type === "mvhd" && b.end - b.dataStart >= 20) {
+        const ver = out[b.dataStart]!;
+        if (ver === 1 && b.end - b.dataStart >= 32) {
+          movieTimescale = u32be(out, b.dataStart + 20);
+          putU64be(out, b.dataStart + 24, BigInt(Math.round(seconds * movieTimescale)));
+        } else if (ver === 0) {
+          movieTimescale = u32be(out, b.dataStart + 12);
+          putU32be(out, b.dataStart + 16, Math.round(seconds * movieTimescale));
+        }
+      } else if (b.type === "mdhd" && b.end - b.dataStart >= 20) {
+        const ver = out[b.dataStart]!;
+        if (ver === 1 && b.end - b.dataStart >= 32) {
+          const ts = u32be(out, b.dataStart + 20);
+          putU64be(out, b.dataStart + 24, BigInt(Math.round(seconds * ts)));
+        } else if (ver === 0) {
+          const ts = u32be(out, b.dataStart + 12);
+          putU32be(out, b.dataStart + 16, Math.round(seconds * ts));
+        }
+      } else if (b.type === "tkhd" && movieTimescale && b.end - b.dataStart >= 24) {
+        const ver = out[b.dataStart]!;
+        if (ver === 1 && b.end - b.dataStart >= 36) {
+          putU64be(out, b.dataStart + 28, BigInt(Math.round(seconds * movieTimescale)));
+        } else if (ver === 0) {
+          putU32be(out, b.dataStart + 20, Math.round(seconds * movieTimescale));
+        }
       } else if (SIMPLE_CONTAINERS.has(b.type)) {
         walk(b.dataStart, b.end);
       }
@@ -351,15 +465,119 @@ function patchDurations(out: Uint8Array, seconds: number): void {
   walk(0, out.length);
 }
 
+function encodeSkipPrimingEdts(segmentDuration: bigint, mediaTime: bigint): Uint8Array {
+  const use64 = segmentDuration > 0xffffffffn || mediaTime > 0x7fffffffn || mediaTime < -0x80000000n;
+  const body = new Uint8Array(8 + (use64 ? 20 : 12));
+  const dv = new DataView(body.buffer);
+  putU32be(body, 0, (use64 ? 1 : 0) << 24);
+  putU32be(body, 4, 1);
+  if (use64) {
+    putU64be(body, 8, segmentDuration);
+    dv.setBigInt64(16, mediaTime, false);
+    putU16be(body, 24, 1);
+    putU16be(body, 26, 0);
+  } else {
+    putU32be(body, 8, Number(segmentDuration));
+    dv.setInt32(12, Number(mediaTime), false);
+    putU16be(body, 16, 1);
+    putU16be(body, 18, 0);
+  }
+  return writeBox("edts", writeBox("elst", body));
+}
+
+/**
+ * Inserts (or replaces) an `edts/elst` box on the first track skipping `prime`
+ * leading media-timescale samples (matches `amcore-hiro-go/mp4.SkipPriming`).
+ */
+export function skipInitPriming(init: Uint8Array, primingSamples: number): Uint8Array {
+  if (!(primingSamples > 0)) return init;
+  const moov = findChild(init, 0, init.byteLength, "moov");
+  if (!moov) return init;
+  const mvhd = findChild(init, moov.dataStart, moov.end, "mvhd");
+  const trak = findChild(init, moov.dataStart, moov.end, "trak");
+  if (!trak) return init;
+
+  let movieTimescale = 0n;
+  if (mvhd && mvhd.end - mvhd.dataStart >= 20) {
+    const ver = init[mvhd.dataStart]!;
+    movieTimescale = BigInt(u32be(init, mvhd.dataStart + (ver === 1 ? 20 : 12)));
+  }
+
+  let mdhdTimescale = 0n;
+  let mdhdDuration = 0n;
+  const mdia = findChild(init, trak.dataStart, trak.end, "mdia");
+  const mdhd = mdia ? findChild(init, mdia.dataStart, mdia.end, "mdhd") : null;
+  if (mdhd && mdhd.end - mdhd.dataStart >= 20) {
+    const ver = init[mdhd.dataStart]!;
+    if (ver === 1 && mdhd.end - mdhd.dataStart >= 32) {
+      mdhdTimescale = BigInt(u32be(init, mdhd.dataStart + 20));
+      mdhdDuration = u64be(init, mdhd.dataStart + 24);
+    } else if (ver === 0) {
+      mdhdTimescale = BigInt(u32be(init, mdhd.dataStart + 12));
+      mdhdDuration = BigInt(u32be(init, mdhd.dataStart + 16));
+    }
+  }
+
+  const prime = BigInt(Math.trunc(primingSamples));
+  let segDur = 0n;
+  if (movieTimescale > 0n && mdhdDuration > prime) {
+    const den = mdhdTimescale > 0n ? mdhdTimescale : 1n;
+    segDur = ((mdhdDuration - prime) * movieTimescale) / den;
+  }
+  const edts = encodeSkipPrimingEdts(segDur, prime);
+
+  const trakChildren: Uint8Array[] = [];
+  let inserted = false;
+  eachBox(init, trak.dataStart, trak.end, (c) => {
+    if (c.type === "edts") return;
+    trakChildren.push(init.slice(c.start, c.end));
+    if (c.type === "tkhd") {
+      trakChildren.push(edts);
+      inserted = true;
+    }
+  });
+  if (!inserted) trakChildren.unshift(edts);
+  const newTrak = writeBox("trak", concat(...trakChildren));
+
+  const moovChildren: Uint8Array[] = [];
+  let replacedTrak = false;
+  eachBox(init, moov.dataStart, moov.end, (c) => {
+    if (c.type === "trak" && !replacedTrak) {
+      moovChildren.push(newTrak);
+      replacedTrak = true;
+    } else {
+      moovChildren.push(init.slice(c.start, c.end));
+    }
+  });
+  const newMoov = writeBox("moov", concat(...moovChildren));
+
+  const topParts: Uint8Array[] = [];
+  eachBox(init, 0, init.byteLength, (b) => {
+    if (b.start === moov.start) topParts.push(newMoov);
+    else topParts.push(init.slice(b.start, b.end));
+  });
+  return concat(...topParts);
+}
+
 /** Strips sinf/pssh/seig/seam from an init segment and restores plaintext codec sample entry. */
-export function transformInitSegment(init: Uint8Array, durationSeconds = 0): Uint8Array {
+export function transformInitSegment(
+  init: Uint8Array,
+  durationOrOpts: number | TransformInitOptions = 0,
+): Uint8Array {
+  const opts: TransformInitOptions =
+    typeof durationOrOpts === "number" ? { durationSeconds: durationOrOpts } : durationOrOpts;
   const parts: Uint8Array[] = [];
   eachBox(init, 0, init.length, (b) => {
     const x = transformBox(init, b);
     if (x) parts.push(x);
   });
-  const out = concat(...parts);
-  patchDurations(out, durationSeconds);
+  let out = concat(...parts);
+  if (opts.durationSeconds && opts.durationSeconds > 0) {
+    patchDurations(out, opts.durationSeconds);
+  }
+  if (opts.primingSamples && opts.primingSamples > 0) {
+    out = skipInitPriming(out, opts.primingSamples);
+  }
   return out;
 }
 
@@ -387,6 +605,8 @@ export interface DecryptedFragmentResult {
   fragmentBytes?: Uint8Array;
   /** Individual decrypted audio frames in order (populated when extractSamples is true). */
   samples: DecryptedSample[];
+  /** Effective 1-based sample_description_index values observed in this fragment's trafs. */
+  descIndices?: number[];
   baseDecodeTime: bigint;
   totalDuration: bigint;
 }
@@ -401,25 +621,48 @@ function decryptorFor(k: KeyIV): Aes128CbcDecrypter {
   return d;
 }
 
+interface ParsedTrun {
+  hasDataOffset: boolean;
+  dataOffset: number;
+  sizes: number[];
+  durations: number[];
+  ctos: number[];
+}
+
 interface ParsedTraf {
   descIndex: number;
+  hasBaseDataOffset: boolean;
+  baseDataOffset: bigint;
   defaultSampleDuration: number;
   defaultSampleSize: number;
   baseDecodeTime: bigint;
-  sampleSizes: number[];
-  sampleDurations: number[];
-  sampleCtos: number[];
+  truns: ParsedTrun[];
   sencBox?: Box;
 }
 
-function parseTfhd(buf: Uint8Array, b: Box): { descIndex: number; defaultDuration: number; defaultSize: number } {
+function parseTfhd(
+  buf: Uint8Array,
+  b: Box,
+): {
+  descIndex: number;
+  hasBaseDataOffset: boolean;
+  baseDataOffset: bigint;
+  defaultDuration: number;
+  defaultSize: number;
+} {
   const p = b.dataStart;
   const flags = u32be(buf, p) & 0xffffff;
   let q = p + 8;
+  let hasBaseDataOffset = false;
+  let baseDataOffset = 0n;
   let descIndex = 0;
   let defaultDuration = 0;
   let defaultSize = 0;
-  if (flags & 0x000001) q += 8;
+  if (flags & 0x000001) {
+    hasBaseDataOffset = true;
+    baseDataOffset = u64be(buf, q);
+    q += 8;
+  }
   if (flags & 0x000002) {
     descIndex = u32be(buf, q);
     q += 4;
@@ -432,7 +675,7 @@ function parseTfhd(buf: Uint8Array, b: Box): { descIndex: number; defaultDuratio
     defaultSize = u32be(buf, q);
     q += 4;
   }
-  return { descIndex, defaultDuration, defaultSize };
+  return { descIndex, hasBaseDataOffset, baseDataOffset, defaultDuration, defaultSize };
 }
 
 function parseTfdt(buf: Uint8Array, b: Box): bigint {
@@ -445,14 +688,20 @@ function parseTrunSamples(
   b: Box,
   defaultDuration: number,
   defaultSize: number,
-): { sizes: number[]; durations: number[]; ctos: number[] } {
+): ParsedTrun {
   const p = b.dataStart;
   const flags = u32be(buf, p) & 0xffffff;
   const count = u32be(buf, p + 4);
-  let q = p + 8;
-  if (flags & 0x000001) q += 4;
-  if (flags & 0x000004) q += 4;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let q = p + 8;
+  let hasDataOffset = false;
+  let dataOffset = 0;
+  if (flags & 0x000001) {
+    hasDataOffset = true;
+    dataOffset = dv.getInt32(q, false);
+    q += 4;
+  }
+  if (flags & 0x000004) q += 4;
   const sizes: number[] = [];
   const durations: number[] = [];
   const ctos: number[] = [];
@@ -477,7 +726,7 @@ function parseTrunSamples(
     durations.push(dur);
     ctos.push(cto);
   }
-  return { sizes, durations, ctos };
+  return { hasDataOffset, dataOffset, sizes, durations, ctos };
 }
 
 /** Rewrites the tfdt baseMediaDecodeTime inside a moof box in-place (for live radio rebasing). */
@@ -528,7 +777,9 @@ export function decryptFragmentDetailed(
   eachBox(fragment, 0, fragment.length, (b) => boxes.push(b));
   const outBoxes: Uint8Array[] = [];
   const samples: DecryptedSample[] = [];
+  const descIndices: number[] = [];
   let pendingTrafList: ParsedTraf[] | null = null;
+  let pendingMoofStart = 0;
   let baseDecodeTime = 0n;
   let totalDuration = 0n;
 
@@ -537,18 +788,19 @@ export function decryptFragmentDetailed(
       const trafs: ParsedTraf[] = [];
       const moofChildren: Uint8Array[] = [];
       eachBox(fragment, b.dataStart, b.end, (child) => {
+        if (child.type === "pssh") return;
         if (child.type !== "traf") {
           if (emitBytes) moofChildren.push(fragment.slice(child.start, child.end));
           return;
         }
         let descIndex = 0;
+        let hasBaseDataOffset = false;
+        let baseDataOffset = 0n;
         let defaultDur = opts.trexDefaultDuration ?? 0;
         let defaultSz = opts.trexDefaultSize ?? 0;
         let tfdtVal = 0n;
         let sencBox: Box | undefined;
-        const sizes: number[] = [];
-        const durations: number[] = [];
-        const ctos: number[] = [];
+        const truns: ParsedTrun[] = [];
         const trafParts: Uint8Array[] = [];
 
         eachBox(fragment, child.dataStart, child.end, (tb) => {
@@ -560,27 +812,28 @@ export function decryptFragmentDetailed(
           if (tb.type === "tfhd") {
             const x = parseTfhd(fragment, tb);
             descIndex = x.descIndex;
+            hasBaseDataOffset = x.hasBaseDataOffset;
+            baseDataOffset = x.baseDataOffset;
             if (x.defaultDuration) defaultDur = x.defaultDuration;
             if (x.defaultSize) defaultSz = x.defaultSize;
           } else if (tb.type === "tfdt") {
             tfdtVal = parseTfdt(fragment, tb);
           } else if (tb.type === "trun") {
-            const tr = parseTrunSamples(fragment, tb, defaultDur, defaultSz);
-            sizes.push(...tr.sizes);
-            durations.push(...tr.durations);
-            ctos.push(...tr.ctos);
+            truns.push(parseTrunSamples(fragment, tb, defaultDur, defaultSz));
           }
           if (emitBytes) trafParts.push(fragment.slice(tb.start, tb.end));
         });
         if (trafs.length === 0) baseDecodeTime = tfdtVal;
+        const effectiveDesc = descIndex || keys.defaultDescIndex || 1;
+        if (!descIndices.includes(effectiveDesc)) descIndices.push(effectiveDesc);
         trafs.push({
           descIndex,
+          hasBaseDataOffset,
+          baseDataOffset,
           defaultSampleDuration: defaultDur,
           defaultSampleSize: defaultSz,
           baseDecodeTime: tfdtVal,
-          sampleSizes: sizes,
-          sampleDurations: durations,
-          sampleCtos: ctos,
+          truns,
           sencBox,
         });
         if (emitBytes) moofChildren.push(writeBox("traf", concat(...trafParts)));
@@ -592,7 +845,8 @@ export function decryptFragmentDetailed(
           moof = rebaseFragmentTfdt(moof, opts.rebaseTfdt);
           baseDecodeTime = opts.rebaseTfdt;
         }
-        const localPositions: number[] = [];
+        const bytesRemoved = b.size - moof.byteLength;
+        const moofDv = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
         eachBox(moof, 8, moof.length, (child) => {
           if (child.type !== "traf") return;
           eachBox(moof, child.dataStart, child.end, (tb) => {
@@ -604,17 +858,20 @@ export function decryptFragmentDetailed(
                 putU32be(moof, pos, 1);
               }
             }
-            if (tb.type === "trun") {
+            if (tb.type === "trun" && bytesRemoved !== 0) {
               const flags = u32be(moof, tb.dataStart) & 0xffffff;
-              if (flags & 1) localPositions.push(tb.dataStart + 8);
+              if (flags & 1) {
+                const pos = tb.dataStart + 8;
+                const oldOff = moofDv.getInt32(pos, false);
+                moofDv.setInt32(pos, oldOff - bytesRemoved, false);
+              }
             }
           });
         });
-        const finalDataOffset = moof.length + 8;
-        for (const pos of localPositions) putU32be(moof, pos, finalDataOffset);
         outBoxes.push(moof);
       }
       pendingTrafList = trafs;
+      pendingMoofStart = b.start;
       continue;
     }
 
@@ -634,42 +891,64 @@ export function decryptFragmentDetailed(
         const dec = decryptorFor(km);
         const needsSubsamplePath = sencEntries.length > 0 || cryptBlocks > 0 || skipBlocks > 0;
 
-        for (let i = 0; i < traf.sampleSizes.length; i++) {
-          const sz = traf.sampleSizes[i]!;
-          const dur = traf.sampleDurations[i] ?? traf.defaultSampleDuration;
-          const cto = traf.sampleCtos[i] ?? 0;
-          if (pos + sz > payload.length) {
-            throw new Error(`mp4: sample overruns mdat (${pos}+${sz}>${payload.length})`);
-          }
-          if (needsSubsamplePath) {
-            const se = sencEntries[i];
-            const sampleIv = se && se.iv.byteLength > 0 ? se.iv : defaultIv;
-            const subs = se?.subsamples ?? [];
-            const decrypted = decryptSubsamples(
-              payload.subarray(pos, pos + sz),
-              sampleIv,
-              dec,
-              subs,
-              cryptBlocks,
-              skipBlocks,
-            );
-            payload.set(decrypted, pos);
-          } else {
-            const aligned = sz & ~15;
-            if (aligned > 0) {
-              const sub = payload.subarray(pos, pos + aligned);
-              dec.decryptBlocks(defaultIv, sub, sub, aligned);
+        let sampleIdx = 0;
+        for (const trun of traf.truns) {
+          if (trun.hasDataOffset) {
+            let resolved = -1;
+            if (traf.hasBaseDataOffset) {
+              const absPos = traf.baseDataOffset + BigInt(trun.dataOffset);
+              const rel = absPos - BigInt(b.dataStart);
+              if (rel >= 0n && rel <= BigInt(payload.length)) {
+                resolved = Number(rel);
+              }
             }
+            if (resolved < 0) {
+              const relMoof = pendingMoofStart + trun.dataOffset - b.dataStart;
+              if (relMoof >= 0 && relMoof <= payload.length) {
+                resolved = relMoof;
+              }
+            }
+            if (resolved >= 0) pos = resolved;
           }
-          if (extractSamples) {
-            samples.push({
-              data: payload.subarray(pos, pos + sz),
-              duration: dur,
-              compositionOffset: cto,
-            });
+
+          for (let i = 0; i < trun.sizes.length; i++) {
+            const sz = trun.sizes[i]!;
+            const dur = trun.durations[i] ?? traf.defaultSampleDuration;
+            const cto = trun.ctos[i] ?? 0;
+            if (pos + sz > payload.length) {
+              throw new Error(`mp4: sample overruns mdat (${pos}+${sz}>${payload.length})`);
+            }
+            if (needsSubsamplePath) {
+              const se = sencEntries[sampleIdx];
+              const sampleIv = se && se.iv.byteLength > 0 ? se.iv : defaultIv;
+              const subs = se?.subsamples ?? [];
+              const decrypted = decryptSubsamples(
+                payload.subarray(pos, pos + sz),
+                sampleIv,
+                dec,
+                subs,
+                cryptBlocks,
+                skipBlocks,
+              );
+              payload.set(decrypted, pos);
+            } else {
+              const aligned = sz & ~15;
+              if (aligned > 0) {
+                const sub = payload.subarray(pos, pos + aligned);
+                dec.decryptBlocks(defaultIv, sub, sub, aligned);
+              }
+            }
+            if (extractSamples) {
+              samples.push({
+                data: payload.subarray(pos, pos + sz),
+                duration: dur,
+                compositionOffset: cto,
+              });
+            }
+            totalDuration += BigInt(dur);
+            pos += sz;
+            sampleIdx++;
           }
-          totalDuration += BigInt(dur);
-          pos += sz;
         }
       }
       if (emitBytes) outBoxes.push(writeBox("mdat", payload));
@@ -683,6 +962,7 @@ export function decryptFragmentDetailed(
   return {
     fragmentBytes: emitBytes ? concat(...outBoxes) : undefined,
     samples,
+    descIndices,
     baseDecodeTime,
     totalDuration,
   };
@@ -698,7 +978,7 @@ export interface DecryptStreamOptions {
   mode: "samples" | "passthrough" | "refragment";
   keys: FragmentKeyset;
   plausibilityCheck?: PlausibilityCheckFn | null;
-  /** Called once if the first decrypted fragment fails plausibility check; return refreshed keyset to retry. */
+  /** Called once per unchecked sample_description_index if a fragment fails plausibility check; return refreshed keyset to retry. */
   onBadKey?: () => Promise<FragmentKeyset | null>;
   trexDefaultDuration?: number;
   trexDefaultSize?: number;
@@ -715,7 +995,7 @@ export async function* decryptFragmentsStream(
   const chunker = new Mp4BoxChunker();
   const reader = source.getReader();
   let keys = opts.keys;
-  let checkedPlausibility = false;
+  const checkedDescs = new Set<number>();
   let pendingPrefix: Uint8Array[] = [];
   let pendingMoof: Uint8Array | null = null;
 
@@ -752,10 +1032,16 @@ export async function* decryptFragmentsStream(
             trexDefaultSize: opts.trexDefaultSize,
           });
 
-          if (!checkedPlausibility && opts.plausibilityCheck && res.samples.length > 0) {
-            checkedPlausibility = true;
+          const fragDescs = res.descIndices && res.descIndices.length > 0 ? res.descIndices : [keys.defaultDescIndex || 1];
+          const needsCheck =
+            Boolean(opts.plausibilityCheck) &&
+            res.samples.length > 0 &&
+            fragDescs.some((d) => !checkedDescs.has(d));
+
+          if (needsCheck && opts.plausibilityCheck) {
             const rawSamples = res.samples.map((s) => s.data);
             if (!opts.plausibilityCheck(rawSamples)) {
+              let recovered = false;
               if (opts.onBadKey) {
                 const refreshed = await opts.onBadKey();
                 if (refreshed) {
@@ -766,9 +1052,14 @@ export async function* decryptFragmentsStream(
                     trexDefaultDuration: opts.trexDefaultDuration,
                     trexDefaultSize: opts.trexDefaultSize,
                   });
+                  recovered = opts.plausibilityCheck(res.samples.map((s) => s.data));
                 }
               }
+              if (!recovered) {
+                throw new Error("mp4: decrypted audio samples failed plausibility check");
+              }
             }
+            for (const d of fragDescs) checkedDescs.add(d);
           }
           yield res;
         }

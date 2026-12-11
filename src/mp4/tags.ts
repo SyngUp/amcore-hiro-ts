@@ -2,6 +2,7 @@
 // with 64-bit integer IDs (cnID/plID/atID/cmID/geID/sfID) aligned with Hiro.
 
 import { concat, putU16be, putU32be, putU64be, utf8 } from "../util/bytes.js";
+import { eachBox, readBox } from "./box.js";
 
 export type ItunesAdvisory = 0 | 1 | 2; // 0=none, 1=explicit, 2=clean
 export type MP4IntegerId = number | bigint;
@@ -212,12 +213,30 @@ export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
   return boxStr("ilst", concat(...atoms));
 }
 
-export function buildUdtaMetaBox(tags: MP4TrackTags): Uint8Array {
+export function buildUdtaMetaBox(tags: MP4TrackTags, existingUdta?: Uint8Array): Uint8Array {
   const hdlrPayload = new Uint8Array(25);
   hdlrPayload.set(utf8("mdir"), 8);
   hdlrPayload.set(utf8("appl"), 12);
   const hdlr = boxStr("hdlr", hdlrPayload);
   const ilst = buildIlstBox(tags);
   const metaPayload = concat(new Uint8Array(4), hdlr, ilst);
-  return boxStr("udta", boxStr("meta", metaPayload));
+  const meta = boxStr("meta", metaPayload);
+
+  const udtaChildren: Uint8Array[] = [];
+  if (existingUdta && existingUdta.byteLength >= 8) {
+    try {
+      const u = readBox(existingUdta, 0, existingUdta.byteLength);
+      if (u.type === "udta") {
+        eachBox(existingUdta, u.dataStart, u.end, (child) => {
+          if (child.type !== "meta") {
+            udtaChildren.push(existingUdta.slice(child.start, child.end));
+          }
+        });
+      }
+    } catch {
+      // Ignore malformed existing udta and fall back to fresh meta-only udta.
+    }
+  }
+  udtaChildren.push(meta);
+  return boxStr("udta", concat(...udtaChildren));
 }

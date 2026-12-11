@@ -1,6 +1,6 @@
 // ISO BMFF / MP4 box reader, writer, and streaming chunk assembler.
 
-import { concat, putU32be, u32be, u64be, utf8 } from "../util/bytes.js";
+import { concat, putU32be, putU64be, u32be, u64be, utf8 } from "../util/bytes.js";
 
 const td = new TextDecoder();
 
@@ -41,11 +41,49 @@ export function readBox(buf: Uint8Array, off: number, end = buf.length): Box {
   };
 }
 
+export function boxHeaderSizeForPayload(payloadByteLength: number | bigint): 8 | 16 {
+  const len = typeof payloadByteLength === "bigint" ? payloadByteLength : BigInt(payloadByteLength);
+  return len + 8n > 0xffffffffn ? 16 : 8;
+}
+
+export function writeBoxHeader(type: string, payloadByteLength: number | bigint): Uint8Array {
+  const len = typeof payloadByteLength === "bigint" ? payloadByteLength : BigInt(payloadByteLength);
+  const fourCC = utf8(type);
+  if (fourCC.byteLength !== 4) {
+    throw new Error(`mp4: box type must be 4 bytes, got ${fourCC.byteLength}`);
+  }
+  if (len + 8n > 0xffffffffn) {
+    const hdr = new Uint8Array(16);
+    putU32be(hdr, 0, 1);
+    hdr.set(fourCC, 4);
+    putU64be(hdr, 8, len + 16n);
+    return hdr;
+  }
+  const hdr = new Uint8Array(8);
+  putU32be(hdr, 0, Number(len + 8n));
+  hdr.set(fourCC, 4);
+  return hdr;
+}
+
 export function writeBox(type: string, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(8 + payload.byteLength);
-  putU32be(out, 0, out.byteLength);
-  out.set(utf8(type), 4);
-  out.set(payload, 8);
+  const hdr = writeBoxHeader(type, payload.byteLength);
+  const out = new Uint8Array(hdr.byteLength + payload.byteLength);
+  out.set(hdr, 0);
+  out.set(payload, hdr.byteLength);
+  return out;
+}
+
+export function writeBoxParts(type: string, parts: readonly Uint8Array[]): Uint8Array {
+  let payloadLen = 0;
+  for (const p of parts) payloadLen += p.byteLength;
+  const hdr = writeBoxHeader(type, payloadLen);
+  const out = new Uint8Array(hdr.byteLength + payloadLen);
+  out.set(hdr, 0);
+  let off = hdr.byteLength;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
   return out;
 }
 
