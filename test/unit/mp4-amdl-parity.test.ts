@@ -13,7 +13,7 @@ import {
   type CatalogSong,
 } from "../../src/ampapi/client.js";
 import { aesCbcEncrypt } from "../../src/crypto/aes.js";
-import { buildAmdlTrackTags, formatArtistList } from "../../src/downloader/engine.js";
+import { Downloader, buildAmdlTrackTags, formatArtistList } from "../../src/downloader/engine.js";
 import {
   AAC_PRIMING_SAMPLES,
   AMDL_MULTI_VALUE_ARTIST_KEYS,
@@ -27,6 +27,7 @@ import {
   inspectInitDefaults,
   muxProgressiveM4A,
   plausibilityChecker,
+  readBox,
   readLoudness,
   readMP4CatalogId,
   readMP4CatalogIdAtom,
@@ -872,5 +873,586 @@ describe("skipInitPriming standalone", () => {
     expect(out[elst.dataStart]).toBe(1); // v1 64-bit elst!
     expect(u64be(out, elst.dataStart + 8)).toBe(5_000_000_000n - BigInt(AAC_PRIMING_SAMPLES));
     expect(u64be(out, elst.dataStart + 16)).toBe(BigInt(AAC_PRIMING_SAMPLES));
+  });
+});
+
+describe("Adversarial review regressions (R1 findings #1-#9)", () => {
+  const zeroKey = new Uint8Array(16);
+  const zeroIv = new Uint8Array(16);
+  const noopKeys: FragmentKeyset = {
+    byDescIndex: new Map([[1, { key: zeroKey, iv: zeroIv }]]),
+    fallback: { key: zeroKey, iv: zeroIv },
+  };
+
+  function makeExt64Mdat(payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(16 + payload.byteLength);
+    putU32be(out, 0, 1);
+    out.set(utf8("mdat"), 4);
+    putU64be(out, 8, BigInt(16 + payload.byteLength));
+    out.set(payload, 16);
+    return out;
+  }
+
+  function makeTfhd(opts: {
+    trackId?: number;
+    baseDataOffset?: bigint;
+    descIndex?: number;
+    defaultDuration?: number;
+    defaultSize?: number;
+    defaultBaseIsMoof?: boolean;
+  }): Uint8Array {
+    let flags = 0;
+    let len = 8;
+    if (opts.baseDataOffset !== undefined) {
+      flags |= 0x000001;
+      len += 8;
+    }
+    if (opts.descIndex !== undefined) {
+      flags |= 0x000002;
+      len += 4;
+    }
+    if (opts.defaultDuration !== undefined) {
+      flags |= 0x000008;
+      len += 4;
+    }
+    if (opts.defaultSize !== undefined) {
+      flags |= 0x000010;
+      len += 4;
+    }
+    if (opts.defaultBaseIsMoof) flags |= 0x020000;
+    const body = new Uint8Array(len);
+    putU32be(body, 0, flags);
+    putU32be(body, 4, opts.trackId ?? 1);
+    let q = 8;
+    if (opts.baseDataOffset !== undefined) {
+      putU64be(body, q, opts.baseDataOffset);
+      q += 8;
+    }
+    if (opts.descIndex !== undefined) {
+      putU32be(body, q, opts.descIndex);
+      q += 4;
+    }
+    if (opts.defaultDuration !== undefined) {
+      putU32be(body, q, opts.defaultDuration);
+      q += 4;
+    }
+    if (opts.defaultSize !== undefined) {
+      putU32be(body, q, opts.defaultSize);
+    }
+    return writeBox("tfhd", body);
+  }
+
+  function makeTrun(opts: { dataOffset?: number; sizes?: number[]; sampleCount?: number }): Uint8Array {
+    const sizes = opts.sizes;
+    const count = opts.sampleCount ?? sizes?.length ?? 0;
+    let flags = 0;
+    let len = 8;
+    if (opts.dataOffset !== undefined) {
+      flags |= 0x000001;
+      len += 4;
+    }
+    if (sizes) {
+      flags |= 0x000200;
+      len += sizes.length * 4;
+    }
+    const body = new Uint8Array(len);
+    const dv = new DataView(body.buffer);
+    putU32be(body, 0, flags);
+    putU32be(body, 4, count);
+    let q = 8;
+    if (opts.dataOffset !== undefined) {
+      dv.setInt32(q, opts.dataOffset, false);
+      q += 4;
+    }
+    if (sizes) {
+      for (const sz of sizes) {
+        putU32be(body, q, sz);
+        q += 4;
+      }
+    }
+    return writeBox("trun", body);
+  }
+
+  it("#1A: adjusts trun.data_offset when 16-byte extended mdat header shrinks to 8 bytes", () => {
+    const payload = new Uint8Array([0x11, 0x22, 0x33, 0x44]); // < 16 bytes -> untouched by cbcs block alignment
+    const tfhd = makeTfhd({ defaultBaseIsMoof: true, defaultDuration: 1024 });
+    // Build draft moof to compute exact moof size, then fill trun.data_offset = moofSize + 16 (ext mdat hdr).
+    const draftTrun = makeTrun({ dataOffset: 0, sizes: [4] });
+    const draftMoof = writeBox("moof", writeBox("traf", concat(tfhd, draftTrun)));
+    const trun = makeTrun({ dataOffset: draftMoof.byteLength + 16, sizes: [4] });
+    const moof = writeBox("moof", writeBox("traf", concat(tfhd, trun)));
+    const frag = concat(moof, makeExt64Mdat(payload));
+
+    const res = decryptFragmentDetailed(frag, noopKeys, { extractSamples: true, emitFragmentBytes: true });
+    expect(res.samples).toHaveLength(1);
+    expect(Array.from(res.samples[0]!.data)).toEqual([0x11, 0x22, 0x33, 0x44]);
+
+    const out = res.fragmentBytes!;
+    const outMoof = findChild(out, 0, out.byteLength, "moof")!;
+    const outMdat = findChild(out, 0, out.byteLength, "mdat")!;
+    const outTraf = findChild(out, outMoof.dataStart, outMoof.end, "traf")!;
+    const outTrun = findChild(out, outTraf.dataStart, outTraf.end, "trun")!;
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const rewrittenOff = dv.getInt32(outTrun.dataStart + 8, false);
+    expect(outMoof.start + rewrittenOff).toBe(outMdat.dataStart);
+    expect(rewrittenOff).toBe(outMoof.size + 8);
+  });
+
+  it("#1B: shifts second moof tfhd.base_data_offset after stripping pssh from first moof", () => {
+    const payload1 = new Uint8Array([0xaa, 0xbb]);
+    const payload2 = new Uint8Array([0xcc, 0xdd]);
+    const pssh = writeBox("pssh", new Uint8Array(24)); // 32 bytes total
+
+    const tfhd1 = makeTfhd({ defaultBaseIsMoof: true, defaultDuration: 1024, defaultSize: 2 });
+    const trun1 = makeTrun({ sampleCount: 1 });
+    const moof1 = writeBox("moof", concat(pssh, writeBox("traf", concat(tfhd1, trun1))));
+    const mdat1 = writeBox("mdat", payload1);
+
+    const draftTfhd2 = makeTfhd({ baseDataOffset: 0n, defaultDuration: 1024, defaultSize: 2 });
+    const trun2 = makeTrun({ sampleCount: 1 });
+    const draftMoof2 = writeBox("moof", writeBox("traf", concat(draftTfhd2, trun2)));
+    const origMdat2DataStart = moof1.byteLength + mdat1.byteLength + draftMoof2.byteLength + 8;
+
+    const tfhd2 = makeTfhd({ baseDataOffset: BigInt(origMdat2DataStart), defaultDuration: 1024, defaultSize: 2 });
+    const moof2 = writeBox("moof", writeBox("traf", concat(tfhd2, trun2)));
+    const mdat2 = writeBox("mdat", payload2);
+
+    const combined = concat(moof1, mdat1, moof2, mdat2);
+    const res = decryptFragmentDetailed(combined, noopKeys, { extractSamples: true, emitFragmentBytes: true });
+    expect(res.samples.map((s) => Array.from(s.data))).toEqual([
+      [0xaa, 0xbb],
+      [0xcc, 0xdd],
+    ]);
+
+    const out = res.fragmentBytes!;
+    const outBoxes: ReturnType<typeof readBox>[] = [];
+    eachBox(out, 0, out.byteLength, (b) => outBoxes.push(b));
+    expect(outBoxes.map((b) => b.type)).toEqual(["moof", "mdat", "moof", "mdat"]);
+    const outMoof2 = outBoxes[2]!;
+    const outMdat2 = outBoxes[3]!;
+    const outTraf2 = findChild(out, outMoof2.dataStart, outMoof2.end, "traf")!;
+    const outTfhd2 = findChild(out, outTraf2.dataStart, outTraf2.end, "tfhd")!;
+    const newBase = u64be(out, outTfhd2.dataStart + 8);
+    expect(newBase).toBe(BigInt(outMdat2.dataStart));
+    expect(newBase).toBe(BigInt(origMdat2DataStart - pssh.byteLength));
+  });
+
+  it("#2: honors explicit tfhd.base_data_offset when first trun omits data_offset in decrypt & progressive mux", () => {
+    const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    const draftTfhd = makeTfhd({ baseDataOffset: 0n, defaultDuration: 1024 });
+    const trun = makeTrun({ sizes: [2] }); // NO data_offset flag!
+    const draftMoof = writeBox("moof", writeBox("traf", concat(draftTfhd, trun)));
+    const targetPos = BigInt(draftMoof.byteLength + 8 + 2); // points at 0xBE 0xEF inside mdat
+    const moof = writeBox(
+      "moof",
+      writeBox("traf", concat(makeTfhd({ baseDataOffset: targetPos, defaultDuration: 1024 }), trun)),
+    );
+    const frag = concat(moof, writeBox("mdat", payload));
+
+    const dec = decryptFragmentDetailed(frag, noopKeys, { extractSamples: true, emitFragmentBytes: true });
+    expect(dec.samples).toHaveLength(1);
+    expect(Array.from(dec.samples[0]!.data)).toEqual([0xbe, 0xef]);
+
+    if (hasFfmpeg()) {
+      const { init } = makeFragmentedAudio("aac", 44100);
+      const cleanInit = transformInitSegment(init);
+      const muxed = muxProgressiveM4A(cleanInit, [frag], { title: "BaseOffset" }, { repairAlac: false });
+      const outMdat = findChild(muxed.data, 0, muxed.data.byteLength, "mdat")!;
+      expect(Array.from(muxed.data.subarray(outMdat.dataStart, outMdat.end))).toEqual([0xbe, 0xef]);
+    }
+  });
+
+  it("#3: checks plausibility independently per SDI in mixed-SDI fragments instead of capping at first 8 samples", async () => {
+    // Construct one fragment with two trafs: traf1 has 8 valid samples (SDI 1), traf2 has 1 bad sample (SDI 2).
+    const validMarker = new Uint8Array(16).fill(0x11);
+    const badMarker = new Uint8Array(16).fill(0xee);
+    const key1 = new Uint8Array(16).fill(0x21);
+    const key2Good = new Uint8Array(16).fill(0x22);
+    const key2Bad = new Uint8Array(16).fill(0x99);
+    const iv = new Uint8Array(16).fill(0x33);
+
+    const enc1 = aesCbcEncrypt(key1, iv, validMarker);
+    const enc2 = aesCbcEncrypt(key2Good, iv, validMarker);
+    const mdatPayload = concat(enc1, enc1, enc1, enc1, enc1, enc1, enc1, enc1, enc2);
+
+    const traf1 = writeBox(
+      "traf",
+      concat(
+        makeTfhd({ descIndex: 1, defaultDuration: 1024 }),
+        makeTrun({ sizes: new Array(8).fill(16) }),
+      ),
+    );
+    const traf2 = writeBox(
+      "traf",
+      concat(
+        makeTfhd({ descIndex: 2, defaultDuration: 1024 }),
+        makeTrun({ sizes: [16] }),
+      ),
+    );
+    const mixedFrag = concat(writeBox("moof", concat(traf1, traf2)), writeBox("mdat", mdatPayload));
+
+    // Plausibility checker that mimics real audio checkers: inspects at most the first 8 samples of whatever array it receives.
+    const cappedChecker = (samples: Uint8Array[]): boolean => {
+      const limit = Math.min(samples.length, 8);
+      for (let i = 0; i < limit; i++) {
+        if (samples[i]![0] !== validMarker[0] || samples[i]![0] === badMarker[0]) return false;
+      }
+      return limit > 0;
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(mixedFrag);
+        c.close();
+      },
+    });
+
+    let refreshed = 0;
+    const results: Uint8Array[] = [];
+    for await (const res of decryptFragmentsStream(stream, {
+      mode: "samples",
+      keys: {
+        byDescIndex: new Map([
+          [1, { key: key1, iv }],
+          [2, { key: key2Bad, iv }], // SDI 1 passes all 8, SDI 2 (9th sample) fails!
+        ]),
+        fallback: { key: key2Bad, iv },
+      },
+      plausibilityCheck: cappedChecker,
+      onBadKey: async () => {
+        refreshed++;
+        return {
+          byDescIndex: new Map([
+            [1, { key: key1, iv }],
+            [2, { key: key2Good, iv }],
+          ]),
+          fallback: { key: key2Good, iv },
+        };
+      },
+    })) {
+      results.push(...res.samples.map((s) => s.data));
+    }
+
+    expect(refreshed).toBe(1);
+    expect(results).toHaveLength(9);
+    expect(results[8]![0]).toBe(validMarker[0]);
+  });
+
+  it.skipIf(!hasFfmpeg())("#4: preserves fragment sgpd v2 default sample group when traf omits sbgp", () => {
+    const { init, fragments } = makeFragmentedAudio("aac", 44100);
+    const cleanInit = transformInitSegment(init);
+
+    // Strip any existing sgpd/sbgp from init & fragment 0, then inject sgpd v2 (roll, default=1, roll_distance=-1) with NO sbgp.
+    const f0 = fragments[0]!;
+    const moof = findChild(f0, 0, f0.byteLength, "moof")!;
+    const mdat = findChild(f0, 0, f0.byteLength, "mdat")!;
+    const traf = findChild(f0, moof.dataStart, moof.end, "traf")!;
+
+    const sgpdV2Body = new Uint8Array(22);
+    sgpdV2Body[0] = 2; // version 2
+    sgpdV2Body.set(utf8("roll"), 4);
+    putU32be(sgpdV2Body, 8, 2); // default_length = 2
+    putU32be(sgpdV2Body, 12, 1); // default_group_description_index = 1
+    putU32be(sgpdV2Body, 16, 1); // entry_count = 1
+    new DataView(sgpdV2Body.buffer).setInt16(20, -1, false); // roll_distance = -1
+    const sgpdV2 = writeBox("sgpd", sgpdV2Body);
+
+    const trafParts: Uint8Array[] = [];
+    eachBox(f0, traf.dataStart, traf.end, (b) => {
+      if (b.type === "sgpd" || b.type === "sbgp") return;
+      trafParts.push(f0.slice(b.start, b.end));
+    });
+    trafParts.push(sgpdV2);
+    const newTraf = writeBox("traf", concat(...trafParts));
+    const moofParts: Uint8Array[] = [];
+    eachBox(f0, moof.dataStart, moof.end, (b) => {
+      moofParts.push(b.type === "traf" ? newTraf : f0.slice(b.start, b.end));
+    });
+    const newMoof = writeBox("moof", concat(...moofParts));
+    // Re-adjust trun.data_offset since moof grew by sgpdV2.
+    const sizeDelta = newMoof.byteLength - moof.size;
+    const outTraf = findChild(newMoof, 8, newMoof.byteLength, "traf")!;
+    const outTrun = findChild(newMoof, outTraf.dataStart, outTraf.end, "trun")!;
+    if ((u32be(newMoof, outTrun.dataStart) & 1) !== 0) {
+      const dv = new DataView(newMoof.buffer, newMoof.byteOffset, newMoof.byteLength);
+      dv.setInt32(outTrun.dataStart + 8, dv.getInt32(outTrun.dataStart + 8, false) + sizeDelta, false);
+    }
+    const patchedFrag = concat(newMoof, f0.slice(mdat.start, mdat.end));
+
+    const muxed = muxProgressiveM4A(cleanInit, [patchedFrag], { title: "SGPD v2 Default" }, { repairAlac: false });
+    const outMoov = findChild(muxed.data, 0, muxed.data.byteLength, "moov")!;
+    const outTrak = findChild(muxed.data, outMoov.dataStart, outMoov.end, "trak")!;
+    const outMdia = findChild(muxed.data, outTrak.dataStart, outTrak.end, "mdia")!;
+    const outMinf = findChild(muxed.data, outMdia.dataStart, outMdia.end, "minf")!;
+    const outStbl = findChild(muxed.data, outMinf.dataStart, outMinf.end, "stbl")!;
+
+    const stblTypes: string[] = [];
+    eachBox(muxed.data, outStbl.dataStart, outStbl.end, (b) => stblTypes.push(b.type));
+    expect(stblTypes).toContain("sgpd");
+    expect(stblTypes).toContain("sbgp");
+
+    const outSgpd = findChild(muxed.data, outStbl.dataStart, outStbl.end, "sgpd")!;
+    const sgpdVer = muxed.data[outSgpd.dataStart]!;
+    const entryStart = sgpdVer >= 2 ? outSgpd.dataStart + 20 : outSgpd.dataStart + 16;
+    const rollDist = new DataView(muxed.data.buffer, muxed.data.byteOffset, muxed.data.byteLength).getInt16(
+      entryStart,
+      false,
+    );
+    expect(rollDist).toBe(-1);
+  });
+
+  it.skipIf(!hasFfmpeg())("#5, #6, #7: preserves ©too on rewriteMP4Lyrics, updates BARCODE, deletes picture:1 & alltags cnID", () => {
+    const srcPath = join(tmpDir, "ffmpeg-encoder-tag.m4a");
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.1:sample_rate=44100",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        srcPath,
+      ],
+      { stdio: "pipe" },
+    );
+    const origBytes = new Uint8Array(readFileSync(srcPath));
+
+    const hasTooAtom = (buf: Uint8Array): boolean => {
+      const moov = findChild(buf, 0, buf.byteLength, "moov");
+      if (!moov) return false;
+      const udta = findChild(buf, moov.dataStart, moov.end, "udta");
+      if (!udta) return false;
+      const meta = findChild(buf, udta.dataStart, udta.end, "meta");
+      if (!meta) return false;
+      const ilst = findChild(buf, meta.dataStart + 4, meta.end, "ilst");
+      if (!ilst) return false;
+      let found = false;
+      eachBox(buf, ilst.dataStart, ilst.end, (b) => {
+        if (buf[b.start + 4] === 0xa9 && buf[b.start + 5] === 0x74 && buf[b.start + 6] === 0x6f && buf[b.start + 7] === 0x6f) {
+          found = true;
+        }
+      });
+      return found;
+    };
+
+    expect(hasTooAtom(origBytes)).toBe(true);
+
+    // #5: rewriteMP4Lyrics must preserve ©too!
+    const rw = rewriteMP4Lyrics(origBytes, "[00:00.00]Hello");
+    expect(rw.changed).toBe(true);
+    expect(hasTooAtom(rw.data)).toBe(true);
+    expect(readMP4Lyrics(rw.data)).toEqual({ lyrics: "[00:00.00]Hello", ok: true });
+
+    // #6: updating barcode over an existing BARCODE custom atom must overwrite cleanly!
+    const withOldBarcode = retagMP4(rw.data, { barcode: "old", catalogId: 123 }).data;
+    expect(readMP4Tags(withOldBarcode).custom?.BARCODE).toBe("old");
+    const withNewBarcode = retagMP4(withOldBarcode, { barcode: "new" }).data;
+    expect(readMP4Tags(withNewBarcode).custom?.BARCODE).toBe("new");
+    expect(hasTooAtom(withNewBarcode)).toBe(true);
+
+    // #7A: picture:1 (1-based) deletes only the first cover!
+    const pic1 = VALID_1X1_PNG;
+    const pic2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+    const twoPics = retagMP4(withNewBarcode, {
+      pictures: [
+        { format: "png", data: pic1 },
+        { format: "jpeg", data: pic2 },
+      ],
+    }).data;
+    expect(readMP4Tags(twoPics).pictures).toHaveLength(2);
+    const afterDelPic1 = retagMP4(twoPics, {}, { deleteFields: ["picture:1"] }).data;
+    const tagsAfterDelPic1 = readMP4Tags(afterDelPic1);
+    expect(tagsAfterDelPic1.pictures).toHaveLength(1);
+    expect(tagsAfterDelPic1.pictures![0]!.format).toBe("jpeg");
+    expect(Array.from(tagsAfterDelPic1.pictures![0]!.data)).toEqual(Array.from(pic2));
+
+    // #7B: deleteFields: ["alltags"] clears cnID (and ©too) instead of re-injecting preserved cnID!
+    expect(readMP4CatalogId(afterDelPic1)).toBe(123n);
+    const afterAllTags = retagMP4(afterDelPic1, {}, { deleteFields: ["alltags"] }).data;
+    expect(readMP4CatalogId(afterAllTags)).toBeNull();
+    expect(readMP4Tags(afterAllTags).custom).toBeUndefined();
+    expect(hasTooAtom(afterAllTags)).toBe(false);
+    // Pictures are kept by alltags (matching go-mp4tag) unless allpictures is also specified.
+    expect(readMP4Tags(afterAllTags).pictures).toHaveLength(1);
+  });
+
+  it("#8: getAlbum track pagination ensures include=artists, extend=extendedAssetUrls, and l on page 2+", async () => {
+    const requestedUrls: string[] = [];
+    const mockHttp: HttpClient = {
+      async do(req) {
+        requestedUrls.push(req.url);
+        if (req.url.includes("/albums/alb-paged?")) {
+          return {
+            status: 200,
+            headers: new Map([["content-type", ["application/json"]]]),
+            url: req.url,
+            via: "direct",
+            body: utf8(
+              JSON.stringify({
+                data: [
+                  {
+                    id: "alb-paged",
+                    type: "albums",
+                    attributes: { name: "Paged Album", artistName: "Main", trackCount: 3 },
+                    relationships: {
+                      tracks: {
+                        data: [
+                          {
+                            id: "s1",
+                            type: "songs",
+                            attributes: {
+                              name: "Track 1",
+                              trackNumber: 1,
+                              discNumber: 1,
+                              extendedAssetUrls: { enhancedHls: "https://example.test/s1.m3u8" },
+                            },
+                            relationships: { artists: { data: [{ id: "ar1", attributes: { name: "Main" } }] } },
+                          },
+                        ],
+                        next: "/v1/catalog/us/albums/alb-paged/tracks?offset=1",
+                      },
+                    },
+                  },
+                ],
+              }),
+            ),
+          };
+        }
+        if (req.url.includes("offset=1")) {
+          return {
+            status: 200,
+            headers: new Map([["content-type", ["application/json"]]]),
+            url: req.url,
+            via: "direct",
+            body: utf8(
+              JSON.stringify({
+                data: [
+                  {
+                    id: "s2",
+                    type: "songs",
+                    attributes: {
+                      name: "Track 2",
+                      trackNumber: 2,
+                      discNumber: 1,
+                      extendedAssetUrls: { enhancedHls: "https://example.test/s2.m3u8" },
+                    },
+                    relationships: { artists: { data: [{ id: "ar2", attributes: { name: "Guest" } }] } },
+                  },
+                ],
+                next: "/v1/catalog/us/albums/alb-paged/tracks?extend=artistUrl&offset=2",
+              }),
+            ),
+          };
+        }
+        return {
+          status: 200,
+          headers: new Map([["content-type", ["application/json"]]]),
+          url: req.url,
+          via: "direct",
+          body: utf8(
+            JSON.stringify({
+              data: [
+                {
+                  id: "s3",
+                  type: "songs",
+                  attributes: {
+                    name: "Track 3",
+                    trackNumber: 3,
+                    discNumber: 1,
+                    extendedAssetUrls: { enhancedHls: "https://example.test/s3.m3u8" },
+                  },
+                  relationships: { artists: { data: [{ id: "ar3", attributes: { name: "Third" } }] } },
+                },
+              ],
+            }),
+          ),
+        };
+      },
+    };
+
+    const api = new AmpApiClient({
+      http: mockHttp,
+      developerTokenProvider: async () => ({ token: "test.jwt.token", expiresAtMs: Date.now() + 3600_000 }),
+    });
+    const album = await api.getAlbum("us", "alb-paged");
+    expect(album.tracks).toHaveLength(3);
+    expect(requestedUrls).toHaveLength(3);
+
+    const page2 = new URL(requestedUrls[1]!);
+    expect(page2.searchParams.get("offset")).toBe("1");
+    expect(page2.searchParams.get("include")).toBe("artists");
+    expect(page2.searchParams.get("extend")).toBe("extendedAssetUrls");
+    expect(page2.searchParams.get("l")).toBe("en-US");
+
+    const page3 = new URL(requestedUrls[2]!);
+    expect(page3.searchParams.get("offset")).toBe("2");
+    expect(page3.searchParams.get("include")).toBe("artists");
+    expect(page3.searchParams.get("extend")).toBe("artistUrl,extendedAssetUrls");
+    expect(page3.searchParams.get("l")).toBe("en-US");
+  });
+
+  it("#9: prefetchAlbumMetadata and prefetchSongMetadata evict transient errors instead of caching undefined forever", async () => {
+    let albumCalls = 0;
+    let songCalls = 0;
+    const fakeAlbum: CatalogCollection = {
+      id: "456",
+      type: "album",
+      name: "Recovered Album",
+      genreNames: [],
+      appleDigitalMaster: false,
+      trackCount: 1,
+      audioTraits: [],
+      isSingle: false,
+      tracks: [],
+    };
+    const fakeSong: CatalogSong = {
+      id: "789",
+      name: "Recovered Song",
+      artistName: "Artist",
+      albumName: "Recovered Album",
+      albumId: "456",
+      genreNames: [],
+      audioTraits: [],
+      appleDigitalMaster: false,
+      hiResLossless: false,
+      hasLyrics: false,
+    };
+
+    const fakeAmpApi = {
+      async getAlbumWithFallback() {
+        albumCalls++;
+        if (albumCalls === 1) throw new Error("transient 503");
+        return fakeAlbum;
+      },
+      async getSong() {
+        songCalls++;
+        if (songCalls === 1) throw new Error("transient 503");
+        return fakeSong;
+      },
+    } as unknown as AmpApiClient;
+
+    const dl = new Downloader({
+      manager: { directHttp: undefined } as unknown as ConstructorParameters<typeof Downloader>[0]["manager"],
+      ampApi: fakeAmpApi,
+    });
+
+    expect(await dl.prefetchAlbumMetadata("us", "456")).toBeUndefined();
+    expect(await dl.prefetchAlbumMetadata("us", "456")).toEqual(fakeAlbum);
+    expect(albumCalls).toBe(2);
+    // Subsequent call hits cache!
+    expect(await dl.prefetchAlbumMetadata("us", "456")).toEqual(fakeAlbum);
+    expect(albumCalls).toBe(2);
+
+    expect(await dl.prefetchSongMetadata("us", "789")).toBeUndefined();
+    expect(await dl.prefetchSongMetadata("us", "789")).toEqual(fakeSong);
+    expect(songCalls).toBe(2);
+    expect(await dl.prefetchSongMetadata("us", "789")).toEqual(fakeSong);
+    expect(songCalls).toBe(2);
   });
 });

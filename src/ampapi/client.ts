@@ -718,6 +718,31 @@ export class AmpApiClient {
     return out;
   }
 
+  private nextTrackPageUrl(nextPath: string): string {
+    const raw =
+      nextPath.startsWith("http://") || nextPath.startsWith("https://")
+        ? nextPath
+        : `${this.apiBase}${nextPath.startsWith("/") ? "" : "/"}${nextPath}`;
+    const u = new URL(raw);
+    const ensureCsvToken = (key: string, token: string) => {
+      const existing = u.searchParams.get(key)?.trim() ?? "";
+      if (!existing) {
+        u.searchParams.set(key, token);
+        return;
+      }
+      const parts = existing.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!parts.includes(token)) {
+        u.searchParams.set(key, `${existing},${token}`);
+      }
+    };
+    ensureCsvToken("include", "artists");
+    ensureCsvToken("extend", "extendedAssetUrls");
+    if (!u.searchParams.has("l") && this.language) {
+      u.searchParams.set("l", this.language);
+    }
+    return u.toString();
+  }
+
   async getAlbum(
     storefront: string,
     id: string,
@@ -744,7 +769,7 @@ export class AmpApiClient {
     let nextPath = asStr(tracksRel?.next);
     while (nextPath) {
       const page = await this.requestJson<{ data?: unknown[]; next?: string }>({
-        pathOrUrl: nextPath,
+        pathOrUrl: this.nextTrackPageUrl(nextPath),
         mediaUserToken: opts?.mediaUserToken,
         signal: opts?.signal,
       });
@@ -835,6 +860,7 @@ export class AmpApiClient {
       query: {
         l: this.language,
         include: "tracks",
+        "include[songs]": "artists",
         "extend[songs]": "extendedAssetUrls",
       },
       mediaUserToken: opts?.mediaUserToken,
@@ -858,7 +884,7 @@ export class AmpApiClient {
     let nextPath = asStr(tracksRel?.next);
     while (nextPath) {
       const page = await this.requestJson<{ data?: unknown[]; next?: string }>({
-        pathOrUrl: nextPath,
+        pathOrUrl: this.nextTrackPageUrl(nextPath),
         mediaUserToken: opts?.mediaUserToken,
         signal: opts?.signal,
       });

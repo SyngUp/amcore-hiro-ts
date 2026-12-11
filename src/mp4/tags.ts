@@ -230,11 +230,56 @@ function normalizePictures(tags: MP4TrackTags): MP4Picture[] {
   return [];
 }
 
+const KNOWN_ILST_FOURCCS = new Set<string>([
+  "----",
+  "covr",
+  "\xa9nam",
+  "sonm",
+  "\xa9alb",
+  "soal",
+  "aART",
+  "soaa",
+  "\xa9ART",
+  "soar",
+  "\xa9cmt",
+  "\xa9wrt",
+  "soco",
+  "cprt",
+  "\xa9lyr",
+  "\xa9gen",
+  "gnre",
+  "desc",
+  "\xa9pub",
+  "\xa9con",
+  "\xa9nrt",
+  "purd",
+  "\xa9trk",
+  "\xa9day",
+  "rtng",
+  "stik",
+  "hdvd",
+  "cpil",
+  "pgap",
+  "tmpo",
+  "trkn",
+  "disk",
+  "plID",
+  "atID",
+  "cnID",
+  "cmID",
+  "geID",
+  "sfID",
+]);
+
 /**
  * Encodes `MP4TrackTags` into a canonical `ilst` box matching AMDL's `go-mp4tag` + `cnID`
  * atom ordering and wire format (plus Hiro extended tags when populated).
  */
-export function buildIlstBox(tags: MP4TrackTags, rawPreservedCnIdAtom?: Uint8Array): Uint8Array {
+export function buildIlstBox(
+  tags: MP4TrackTags,
+  rawPreservedCnIdAtom?: Uint8Array,
+  preservedUnknownAtoms?: readonly Uint8Array[],
+): Uint8Array {
   const atoms: Uint8Array[] = [];
 
   if (tags.title) atoms.push(textAtom("nam", tags.title, true));
@@ -331,6 +376,12 @@ export function buildIlstBox(tags: MP4TrackTags, rawPreservedCnIdAtom?: Uint8Arr
   const covr = picturesAtom(normalizePictures(tags));
   if (covr) atoms.push(covr);
 
+  if (preservedUnknownAtoms && preservedUnknownAtoms.length > 0) {
+    for (const raw of preservedUnknownAtoms) {
+      if (raw.byteLength >= 8) atoms.push(raw);
+    }
+  }
+
   // cnID sits at the end of ilst, matching AMDL's injectMP4CatalogIDAtom.
   const cnId = parsePositiveBigInt(tags.catalogId);
   if (cnId !== null) {
@@ -346,12 +397,13 @@ export function buildUdtaMetaBox(
   tags: MP4TrackTags,
   existingUdta?: Uint8Array,
   rawPreservedCnIdAtom?: Uint8Array,
+  preservedUnknownAtoms?: readonly Uint8Array[],
 ): Uint8Array {
   const hdlrPayload = new Uint8Array(25);
   hdlrPayload.set(utf8("mdir"), 8);
   hdlrPayload.set(utf8("appl"), 12);
   const hdlr = boxStr("hdlr", hdlrPayload);
-  const ilst = buildIlstBox(tags, rawPreservedCnIdAtom);
+  const ilst = buildIlstBox(tags, rawPreservedCnIdAtom, preservedUnknownAtoms);
   const metaPayload = concat(new Uint8Array(4), hdlr, ilst);
   const meta = boxStr("meta", metaPayload);
 
@@ -443,15 +495,19 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
     off = atom.end;
 
     if (fourCC === "----") {
+      let mean = "";
       let name = "";
       const values: string[] = [];
       eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
-        if (child.type === "name" && child.dataStart + 4 <= child.end) {
+        if (child.type === "mean" && child.dataStart + 4 <= child.end) {
+          mean = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end));
+        } else if (child.type === "name" && child.dataStart + 4 <= child.end) {
           name = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end)).toUpperCase();
         } else if (child.type === "data" && child.dataStart + 8 <= child.end) {
           values.push(fromUtf8(mp4OrMoov.subarray(child.dataStart + 8, child.end)));
         }
       });
+      if (mean && mean !== "com.apple.iTunes") continue;
       if (name && values.length > 0) {
         if (custom[name] === undefined) {
           custom[name] = values[0]!;
@@ -645,6 +701,40 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
   }
 }
 
+/** Collects unknown `ilst` child atoms (e.g. `©too`, non-iTunes `----`) to preserve verbatim on merge. */
+function readUnknownIlstAtoms(mp4OrMoov: Uint8Array): Uint8Array[] {
+  const unknown: Uint8Array[] = [];
+  try {
+    const moov = findChild(mp4OrMoov, 0, mp4OrMoov.byteLength, "moov");
+    if (!moov) return unknown;
+    const ilst = locateIlstInMoov(mp4OrMoov, moov.dataStart, moov.end);
+    if (!ilst) return unknown;
+    for (let off = ilst.dataStart; off < ilst.end; ) {
+      const atom = readBox(mp4OrMoov, off, ilst.end);
+      const fourCC = readFourCCLatin1(mp4OrMoov, atom.start + 4);
+      off = atom.end;
+      if (!KNOWN_ILST_FOURCCS.has(fourCC)) {
+        unknown.push(mp4OrMoov.slice(atom.start, atom.end));
+        continue;
+      }
+      if (fourCC === "----") {
+        let mean = "";
+        eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
+          if (child.type === "mean" && child.dataStart + 4 <= child.end) {
+            mean = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end));
+          }
+        });
+        if (mean && mean !== "com.apple.iTunes") {
+          unknown.push(mp4OrMoov.slice(atom.start, atom.end));
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed ilst
+  }
+  return unknown;
+}
+
 /** Returns the raw `moov.udta.meta.ilst.cnID` atom bytes (matching AMDL `readMP4CatalogIDAtom`). */
 export function readMP4CatalogIdAtom(mp4OrMoov: Uint8Array): Uint8Array | null {
   try {
@@ -711,7 +801,7 @@ function mergeTags(
 ): MP4TrackTags {
   const del = new Set(deleteFields.map((s) => s.toLowerCase()));
   const out: MP4TrackTags = del.has("alltags")
-    ? { pictures: existing.pictures, cover: existing.cover }
+    ? { pictures: existing.pictures ? [...existing.pictures] : undefined, cover: existing.cover }
     : {
         ...existing,
         custom: existing.custom ? { ...existing.custom } : undefined,
@@ -726,6 +816,22 @@ function mergeTags(
   if (del.has("allpictures")) {
     out.pictures = undefined;
     out.cover = undefined;
+  }
+  const deletePicIndices = new Set<number>();
+  for (const d of del) {
+    if (d.startsWith("picture:")) {
+      const rawIdx = d.slice("picture:".length);
+      if (/^\d+$/.test(rawIdx)) {
+        const oneBased = Number(rawIdx);
+        if (oneBased >= 1) deletePicIndices.add(oneBased - 1);
+      }
+    }
+  }
+  if (deletePicIndices.size > 0) {
+    const currentPics = normalizePictures(out);
+    const remaining = currentPics.filter((_, idx) => !deletePicIndices.has(idx));
+    out.pictures = remaining.length > 0 ? remaining : undefined;
+    out.cover = remaining[0]?.data;
   }
   if (del.has("title")) out.title = undefined;
   if (del.has("titlesort")) out.titleSort = undefined;
@@ -757,6 +863,11 @@ function mergeTags(
   if (del.has("itunesalbumid")) out.itunesAlbumId = undefined;
   if (del.has("itunesartistid")) out.itunesArtistId = undefined;
   if (del.has("catalogid")) out.catalogId = undefined;
+  if (del.has("barcode")) {
+    out.barcode = undefined;
+    if (out.custom) delete out.custom["BARCODE"];
+    if (out.multiCustom) delete out.multiCustom["BARCODE"];
+  }
 
   for (const rawKey of replaceCustomKeys) {
     const key = rawKey.toUpperCase();
@@ -805,7 +916,11 @@ function mergeTags(
   if (incoming.composerId !== undefined) out.composerId = incoming.composerId;
   if (incoming.genreId !== undefined) out.genreId = incoming.genreId;
   if (incoming.storefrontId !== undefined) out.storefrontId = incoming.storefrontId;
-  if (incoming.barcode) out.barcode = incoming.barcode;
+  if (incoming.barcode?.trim()) {
+    out.barcode = incoming.barcode.trim();
+    if (out.custom) delete out.custom["BARCODE"];
+    if (out.multiCustom) delete out.multiCustom["BARCODE"];
+  }
   if ((incoming.trackNumber ?? 0) > 0) out.trackNumber = incoming.trackNumber;
   if ((incoming.trackTotal ?? 0) > 0) out.trackTotal = incoming.trackTotal;
   if ((incoming.discNumber ?? 0) > 0) out.discNumber = incoming.discNumber;
@@ -1048,11 +1163,13 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
   const origMoov = mp4Bytes.slice(moov.start, moov.end);
   const existingUdtaBox = findChild(origMoov, 8, origMoov.byteLength, "udta");
   const existingUdtaRaw = existingUdtaBox ? origMoov.slice(existingUdtaBox.start, existingUdtaBox.end) : undefined;
-  const deletingCatalogId = (opts.deleteFields ?? []).some((d) => d.toLowerCase() === "catalogid");
+  const deleteSet = new Set((opts.deleteFields ?? []).map((d) => d.toLowerCase()));
+  const deletingCatalogId = deleteSet.has("catalogid") || deleteSet.has("alltags");
   const preservedCnId =
     merge && tags.catalogId === undefined && !deletingCatalogId
       ? readMP4CatalogIdAtom(origMoov) ?? undefined
       : undefined;
+  const preservedUnknownAtoms = merge && !deleteSet.has("alltags") ? readUnknownIlstAtoms(origMoov) : undefined;
 
   const finalTags = merge
     ? mergeTags(readMP4Tags(origMoov), tags, opts.deleteFields, opts.replaceCustomKeys)
@@ -1061,7 +1178,7 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     // Preserve raw cnID atom bytes verbatim (including explicit 64-bit encodings) across partial updates.
     finalTags.catalogId = undefined;
   }
-  const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId);
+  const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId, preservedUnknownAtoms);
   const newMoov = replaceMoovUdta(origMoov, newUdta);
 
   // Fast path 1: head-slot in-place rewrite (zero mdat shift, zero stco/co64 modification).

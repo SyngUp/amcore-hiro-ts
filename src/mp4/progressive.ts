@@ -727,7 +727,7 @@ class SampleGroupCollector {
       let st = this.groups.get(gt);
       if (!st) {
         const fg = fragSgpds.get(gt);
-        st = new SampleGroupState(gt, fg?.version ?? 1, fg?.flags ?? 0, fg?.defaultGroupDescriptionIndex ?? 0);
+        st = new SampleGroupState(gt, fg?.version ?? 1, fg?.flags ?? 0, 0);
         this.groups.set(gt, st);
         this.order.push(st);
       }
@@ -736,7 +736,7 @@ class SampleGroupCollector {
         st.sbgpVersion = sbgp.version;
         st.sbgpFlags = sbgp.flags;
         st.sbgpParam = sbgp.groupingTypeParameter;
-        if (priorSamples > 0) st.appendRun(priorSamples, 0);
+        if (priorSamples > 0) st.appendRun(priorSamples, st.defaultGroupId);
       } else if (
         st.sbgpVersion !== sbgp.version ||
         st.sbgpFlags !== sbgp.flags ||
@@ -779,14 +779,55 @@ class SampleGroupCollector {
         throw new Error(`progressive mux: sbgp "${gt}" covers ${covered} samples, fragment has ${fragSamples}`);
       }
       if (covered < fragSamples) {
-        st.appendRun(fragSamples - covered, 0);
+        st.appendRun(fragSamples - covered, st.defaultGroupId);
       }
     }
 
+    // Handle fragment-level sgpd v2+ default_group_description_index when traf omits sbgp.
     if (fragSamples > 0) {
+      for (const [gt, fg] of fragSgpds) {
+        if (seenInFrag.has(gt) || fg.defaultGroupDescriptionIndex === 0) continue;
+        seenInFrag.add(gt);
+        let st = this.groups.get(gt);
+        if (!st) {
+          st = new SampleGroupState(gt, fg.version, fg.flags, 0);
+          this.groups.set(gt, st);
+          this.order.push(st);
+        }
+        const defIdx = fg.defaultGroupDescriptionIndex;
+        let mapped = 0;
+        if (defIdx > SBGP_FRAGMENT_INDEX_BASE) {
+          const localIdx = defIdx - SBGP_FRAGMENT_INDEX_BASE - 1;
+          if (localIdx < 0 || localIdx >= fg.entries.length) {
+            throw new Error(
+              `progressive mux: sgpd "${gt}" default_group_description_index references missing fragment entry ${defIdx - SBGP_FRAGMENT_INDEX_BASE}`,
+            );
+          }
+          mapped = st.internEntry(fg.entries[localIdx]!);
+        } else if (defIdx === SBGP_FRAGMENT_INDEX_BASE) {
+          throw new Error(`progressive mux: invalid sgpd "${gt}" default_group_description_index ${defIdx}`);
+        } else if (st.initEntryCount > 0 && defIdx <= st.initEntryCount) {
+          mapped = defIdx;
+        } else if (defIdx >= 1 && defIdx <= fg.entries.length) {
+          mapped = st.internEntry(fg.entries[defIdx - 1]!);
+        } else {
+          throw new Error(
+            `progressive mux: sgpd "${gt}" default_group_description_index ${defIdx} out of range`,
+          );
+        }
+        if (!st.hasSbgp) {
+          st.hasSbgp = true;
+          st.sbgpVersion = 0;
+          st.sbgpFlags = 0;
+          st.sbgpParam = 0;
+          if (priorSamples > 0) st.appendRun(priorSamples, st.defaultGroupId);
+        }
+        st.appendRun(fragSamples, mapped);
+      }
+
       for (const st of this.order) {
         if (st.hasSbgp && !seenInFrag.has(st.groupingType)) {
-          st.appendRun(fragSamples, 0);
+          st.appendRun(fragSamples, st.defaultGroupId);
         }
       }
     }
@@ -1063,7 +1104,10 @@ export function muxProgressiveM4A(
       let fragSampleCount = 0;
       let fragDataBytes = 0;
       const fragPayloadParts: Uint8Array[] = [];
-      let cursor = mdat.dataStart;
+      let cursor =
+        hasBaseDataOffset && baseDataOffset >= BigInt(mdat.dataStart) && baseDataOffset <= BigInt(mdat.end)
+          ? Number(baseDataOffset)
+          : mdat.dataStart;
 
       for (const trun of truns) {
         const p = trun.dataStart;
@@ -1439,7 +1483,10 @@ export function muxProgressiveMP4(
         let fragSampleCount = 0;
         let fragDataBytes = 0;
         const fragPayloadParts: Uint8Array[] = [];
-        let cursor = mdat.dataStart;
+        let cursor =
+          hasBaseDataOffset && baseDataOffset >= BigInt(mdat.dataStart) && baseDataOffset <= BigInt(mdat.end)
+            ? Number(baseDataOffset)
+            : mdat.dataStart;
 
         for (const trun of truns) {
           const p = trun.dataStart;

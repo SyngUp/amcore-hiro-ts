@@ -598,6 +598,8 @@ export interface DecryptedSample {
   data: Uint8Array;
   duration: number;
   compositionOffset: number;
+  /** Effective 1-based sample_description_index that produced this sample. */
+  descIndex?: number;
 }
 
 export interface DecryptedFragmentResult {
@@ -761,6 +763,99 @@ export interface DecryptFragmentOptions {
   rebaseTfdt?: bigint;
 }
 
+function patchMoofForEmittedMdat(
+  moof: Uint8Array,
+  origMoofStart: number,
+  outMoofStart: number,
+  origMdatStart: number,
+  origMdatDataStart: number,
+  origMdatEnd: number,
+  outMdatStart: number,
+  outMdatDataStart: number,
+): void {
+  const moofDv = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
+  const moofHeaderLen = u32be(moof, 0) === 1 ? 16 : 8;
+  const origMdatDataStartBig = BigInt(origMdatDataStart);
+  const origMdatEndBig = BigInt(origMdatEnd);
+  const origMoofStartBig = BigInt(origMoofStart);
+  const origMdatStartBig = BigInt(origMdatStart);
+  const outMoofStartBig = BigInt(outMoofStart);
+  const outMdatStartBig = BigInt(outMdatStart);
+  const outMdatDataStartBig = BigInt(outMdatDataStart);
+
+  eachBox(moof, moofHeaderLen, moof.length, (child) => {
+    if (child.type !== "traf") return;
+    let hasBase = false;
+    let origBase = origMoofStartBig;
+    let newBase = outMoofStartBig;
+    const trunBoxes: Box[] = [];
+
+    eachBox(moof, child.dataStart, child.end, (tb) => {
+      if (tb.type === "tfhd") {
+        const flags = u32be(moof, tb.dataStart) & 0xffffff;
+        let q = tb.dataStart + 8;
+        if (flags & 1) {
+          hasBase = true;
+          origBase = u64be(moof, q);
+          if (origBase >= origMdatDataStartBig && origBase <= origMdatEndBig) {
+            newBase = outMdatDataStartBig + (origBase - origMdatDataStartBig);
+            putU64be(moof, q, newBase);
+          } else if (origBase === origMoofStartBig) {
+            newBase = outMoofStartBig;
+            putU64be(moof, q, newBase);
+          } else if (origBase === origMdatStartBig) {
+            newBase = outMdatStartBig;
+            putU64be(moof, q, newBase);
+          } else if (origBase > origMoofStartBig && origBase < origMdatStartBig) {
+            newBase = outMoofStartBig + (origBase - origMoofStartBig);
+            putU64be(moof, q, newBase);
+          } else {
+            newBase = origBase;
+          }
+          q += 8;
+        }
+        if (flags & 2) {
+          putU32be(moof, q, 1);
+        }
+      } else if (tb.type === "trun") {
+        trunBoxes.push(tb);
+      }
+    });
+
+    for (const tb of trunBoxes) {
+      const flags = u32be(moof, tb.dataStart) & 0xffffff;
+      if (!(flags & 1)) continue;
+      const pos = tb.dataStart + 8;
+      const oldOff = moofDv.getInt32(pos, false);
+      const origAbs = (hasBase ? origBase : origMoofStartBig) + BigInt(oldOff);
+      if (origAbs >= origMdatDataStartBig && origAbs <= origMdatEndBig) {
+        const newAbs = outMdatDataStartBig + (origAbs - origMdatDataStartBig);
+        moofDv.setInt32(pos, Number(newAbs - newBase), false);
+      } else if (hasBase) {
+        const fallbackAbs = origMoofStartBig + BigInt(oldOff);
+        if (fallbackAbs >= origMdatDataStartBig && fallbackAbs <= origMdatEndBig) {
+          const newAbs = outMdatDataStartBig + (fallbackAbs - origMdatDataStartBig);
+          moofDv.setInt32(pos, Number(newAbs - outMoofStartBig), false);
+        }
+      }
+    }
+  });
+}
+
+function groupSamplesByDesc(samples: readonly DecryptedSample[], fallbackDesc: number): Map<number, Uint8Array[]> {
+  const byDesc = new Map<number, Uint8Array[]>();
+  for (const s of samples) {
+    const d = s.descIndex ?? fallbackDesc;
+    let bucket = byDesc.get(d);
+    if (!bucket) {
+      bucket = [];
+      byDesc.set(d, bucket);
+    }
+    bucket.push(s.data);
+  }
+  return byDesc;
+}
+
 /**
  * Decrypts one fMP4 fragment (moof+mdat, optionally preceded by styp).
  * FairPlay cbcs resets the CKC IV for every sample.
@@ -776,10 +871,13 @@ export function decryptFragmentDetailed(
   const boxes: Box[] = [];
   eachBox(fragment, 0, fragment.length, (b) => boxes.push(b));
   const outBoxes: Uint8Array[] = [];
+  let outOffset = 0;
   const samples: DecryptedSample[] = [];
   const descIndices: number[] = [];
   let pendingTrafList: ParsedTraf[] | null = null;
   let pendingMoofStart = 0;
+  let pendingMoofOutStart = 0;
+  let pendingMoofBytes: Uint8Array | null = null;
   let baseDecodeTime = 0n;
   let totalDuration = 0n;
 
@@ -845,30 +943,10 @@ export function decryptFragmentDetailed(
           moof = rebaseFragmentTfdt(moof, opts.rebaseTfdt);
           baseDecodeTime = opts.rebaseTfdt;
         }
-        const bytesRemoved = b.size - moof.byteLength;
-        const moofDv = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-        eachBox(moof, 8, moof.length, (child) => {
-          if (child.type !== "traf") return;
-          eachBox(moof, child.dataStart, child.end, (tb) => {
-            if (tb.type === "tfhd") {
-              const flags = u32be(moof, tb.dataStart) & 0xffffff;
-              if (flags & 2) {
-                let pos = tb.dataStart + 8;
-                if (flags & 1) pos += 8;
-                putU32be(moof, pos, 1);
-              }
-            }
-            if (tb.type === "trun" && bytesRemoved !== 0) {
-              const flags = u32be(moof, tb.dataStart) & 0xffffff;
-              if (flags & 1) {
-                const pos = tb.dataStart + 8;
-                const oldOff = moofDv.getInt32(pos, false);
-                moofDv.setInt32(pos, oldOff - bytesRemoved, false);
-              }
-            }
-          });
-        });
+        pendingMoofOutStart = outOffset;
+        pendingMoofBytes = moof;
         outBoxes.push(moof);
+        outOffset += moof.byteLength;
       }
       pendingTrafList = trafs;
       pendingMoofStart = b.start;
@@ -890,6 +968,13 @@ export function decryptFragmentDetailed(
         const sencEntries = traf.sencBox ? parseSenc(fragment, traf.sencBox, ivSize) : [];
         const dec = decryptorFor(km);
         const needsSubsamplePath = sencEntries.length > 0 || cryptBlocks > 0 || skipBlocks > 0;
+
+        if (traf.hasBaseDataOffset) {
+          const relBase = traf.baseDataOffset - BigInt(b.dataStart);
+          if (relBase >= 0n && relBase <= BigInt(payload.length)) {
+            pos = Number(relBase);
+          }
+        }
 
         let sampleIdx = 0;
         for (const trun of traf.truns) {
@@ -943,6 +1028,7 @@ export function decryptFragmentDetailed(
                 data: payload.subarray(pos, pos + sz),
                 duration: dur,
                 compositionOffset: cto,
+                descIndex: effectiveDesc,
               });
             }
             totalDuration += BigInt(dur);
@@ -951,12 +1037,36 @@ export function decryptFragmentDetailed(
           }
         }
       }
-      if (emitBytes) outBoxes.push(writeBox("mdat", payload));
+      if (emitBytes) {
+        const outMdatStart = outOffset;
+        const outMdat = writeBox("mdat", payload);
+        const outMdatHeaderLen = outMdat.byteLength - payload.byteLength;
+        const outMdatDataStart = outMdatStart + outMdatHeaderLen;
+        if (pendingMoofBytes) {
+          patchMoofForEmittedMdat(
+            pendingMoofBytes,
+            pendingMoofStart,
+            pendingMoofOutStart,
+            b.start,
+            b.dataStart,
+            b.end,
+            outMdatStart,
+            outMdatDataStart,
+          );
+        }
+        outBoxes.push(outMdat);
+        outOffset += outMdat.byteLength;
+      }
       pendingTrafList = null;
+      pendingMoofBytes = null;
       continue;
     }
 
-    if (emitBytes) outBoxes.push(fragment.slice(b.start, b.end));
+    if (emitBytes) {
+      const raw = fragment.slice(b.start, b.end);
+      outBoxes.push(raw);
+      outOffset += raw.byteLength;
+    }
   }
 
   return {
@@ -1032,34 +1142,43 @@ export async function* decryptFragmentsStream(
             trexDefaultSize: opts.trexDefaultSize,
           });
 
-          const fragDescs = res.descIndices && res.descIndices.length > 0 ? res.descIndices : [keys.defaultDescIndex || 1];
-          const needsCheck =
-            Boolean(opts.plausibilityCheck) &&
-            res.samples.length > 0 &&
-            fragDescs.some((d) => !checkedDescs.has(d));
-
-          if (needsCheck && opts.plausibilityCheck) {
-            const rawSamples = res.samples.map((s) => s.data);
-            if (!opts.plausibilityCheck(rawSamples)) {
-              let recovered = false;
-              if (opts.onBadKey) {
-                const refreshed = await opts.onBadKey();
-                if (refreshed) {
-                  keys = refreshed;
-                  res = decryptFragmentDetailed(fragRaw, keys, {
-                    extractSamples,
-                    emitFragmentBytes,
-                    trexDefaultDuration: opts.trexDefaultDuration,
-                    trexDefaultSize: opts.trexDefaultSize,
-                  });
-                  recovered = opts.plausibilityCheck(res.samples.map((s) => s.data));
+          const defaultDesc = keys.defaultDescIndex || 1;
+          if (opts.plausibilityCheck && res.samples.length > 0) {
+            const byDesc = groupSamplesByDesc(res.samples, defaultDesc);
+            const uncheckedDescs = [...byDesc.keys()].filter((d) => !checkedDescs.has(d));
+            if (uncheckedDescs.length > 0) {
+              const allPlausible = (groups: Map<number, Uint8Array[]>, targets: number[]) =>
+                targets.every((d) => {
+                  const arr = groups.get(d);
+                  return !arr || arr.length === 0 || opts.plausibilityCheck!(arr);
+                });
+              if (!allPlausible(byDesc, uncheckedDescs)) {
+                let recovered = false;
+                if (opts.onBadKey) {
+                  const refreshed = await opts.onBadKey();
+                  if (refreshed) {
+                    keys = refreshed;
+                    res = decryptFragmentDetailed(fragRaw, keys, {
+                      extractSamples,
+                      emitFragmentBytes,
+                      trexDefaultDuration: opts.trexDefaultDuration,
+                      trexDefaultSize: opts.trexDefaultSize,
+                    });
+                    const retryByDesc = groupSamplesByDesc(res.samples, keys.defaultDescIndex || 1);
+                    const retryUnchecked = [...retryByDesc.keys()].filter((d) => !checkedDescs.has(d));
+                    recovered = allPlausible(retryByDesc, retryUnchecked);
+                    if (recovered) {
+                      for (const d of retryUnchecked) checkedDescs.add(d);
+                    }
+                  }
                 }
-              }
-              if (!recovered) {
-                throw new Error("mp4: decrypted audio samples failed plausibility check");
+                if (!recovered) {
+                  throw new Error("mp4: decrypted audio samples failed plausibility check");
+                }
+              } else {
+                for (const d of uncheckedDescs) checkedDescs.add(d);
               }
             }
-            for (const d of fragDescs) checkedDescs.add(d);
           }
           yield res;
         }

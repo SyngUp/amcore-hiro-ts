@@ -391,28 +391,54 @@ export class Downloader {
     this.defaultTrackConcurrency = Math.max(1, cfg.trackConcurrency ?? 2);
   }
 
-  /** Pre-warms catalog metadata with in-flight deduplication (Hiro a46e638). */
+  /** Pre-warms catalog metadata with in-flight deduplication (Hiro a46e638); transient errors are not cached. */
   prefetchSongMetadata(storefront: string, songId: string, signal?: AbortSignal): Promise<CatalogSong | undefined> {
     if (!this.ampApi) return Promise.resolve(undefined);
     const key = `${storefrontCountryCode(storefront)}:${songId}`;
     const existing = this.metadataPrefetchFlights.get(key);
     if (existing) return existing;
-    const p = this.ampApi
+    const p: Promise<CatalogSong | undefined> = this.ampApi
       .getSong(storefrontCountryCode(storefront), songId, { signal })
-      .catch(() => undefined);
+      .then(
+        (song) => {
+          if (!song && this.metadataPrefetchFlights.get(key) === p) {
+            this.metadataPrefetchFlights.delete(key);
+          }
+          return song;
+        },
+        () => {
+          if (this.metadataPrefetchFlights.get(key) === p) {
+            this.metadataPrefetchFlights.delete(key);
+          }
+          return undefined;
+        },
+      );
     this.metadataPrefetchFlights.set(key, p);
     return p;
   }
 
-  /** Pre-warms and coalesces album metadata across concurrent tracks sharing an albumId (AMDL trackMetadataResolver). */
+  /** Pre-warms and coalesces album metadata across concurrent tracks sharing an albumId (AMDL trackMetadataResolver); transient errors are not cached. */
   prefetchAlbumMetadata(storefront: string, albumId: string, signal?: AbortSignal): Promise<CatalogCollection | undefined> {
     if (!this.ampApi || !albumId) return Promise.resolve(undefined);
     const key = `${storefrontCountryCode(storefront)}:${albumId}`;
     const existing = this.albumPrefetchFlights.get(key);
     if (existing) return existing;
-    const p = this.ampApi
+    const p: Promise<CatalogCollection | undefined> = this.ampApi
       .getAlbumWithFallback(storefrontCountryCode(storefront), albumId, { signal })
-      .catch(() => undefined);
+      .then(
+        (album) => {
+          if (!album && this.albumPrefetchFlights.get(key) === p) {
+            this.albumPrefetchFlights.delete(key);
+          }
+          return album;
+        },
+        () => {
+          if (this.albumPrefetchFlights.get(key) === p) {
+            this.albumPrefetchFlights.delete(key);
+          }
+          return undefined;
+        },
+      );
     this.albumPrefetchFlights.set(key, p);
     return p;
   }
@@ -726,26 +752,50 @@ export class Downloader {
         trexDefaultDuration,
         trexDefaultSize,
       });
-      const fragDescs = dec.descIndices && dec.descIndices.length > 0 ? dec.descIndices : [defaultDescIndex];
-      const needsVerify = Boolean(checkPlausible) && dec.samples.length > 0 && fragDescs.some((d) => !verifiedDescs.has(d));
-      if (needsVerify && checkPlausible) {
-        if (!checkPlausible(dec.samples.map((s) => s.data))) {
-          const refreshed = await fetchKeys(true);
-          keys = refreshed.keyset;
-          keysByUri = refreshed.byUri;
-          const retryKv = segKeyUri ? keysByUri.get(segKeyUri) : undefined;
-          const retryKeys: FragmentKeyset = retryKv ? { ...keys, fallback: retryKv } : keys;
-          dec = decryptFragmentDetailed(enc, retryKeys, {
-            extractSamples: true,
-            emitFragmentBytes: true,
-            trexDefaultDuration,
-            trexDefaultSize,
-          });
-          if (!checkPlausible(dec.samples.map((s) => s.data))) {
-            throw new CoreError("crypto", "downloader.decrypt", `decrypted audio failed plausibility check for ${trackId}`);
+      if (checkPlausible && dec.samples.length > 0) {
+        const groupByDesc = (samples: typeof dec.samples, fallbackDesc: number) => {
+          const map = new Map<number, Uint8Array[]>();
+          for (const s of samples) {
+            const d = s.descIndex ?? fallbackDesc;
+            let bucket = map.get(d);
+            if (!bucket) {
+              bucket = [];
+              map.set(d, bucket);
+            }
+            bucket.push(s.data);
+          }
+          return map;
+        };
+        const byDesc = groupByDesc(dec.samples, defaultDescIndex);
+        const uncheckedDescs = [...byDesc.keys()].filter((d) => !verifiedDescs.has(d));
+        if (uncheckedDescs.length > 0) {
+          const allPlausible = (groups: Map<number, Uint8Array[]>, targets: number[]) =>
+            targets.every((d) => {
+              const arr = groups.get(d);
+              return !arr || arr.length === 0 || checkPlausible(arr);
+            });
+          if (!allPlausible(byDesc, uncheckedDescs)) {
+            const refreshed = await fetchKeys(true);
+            keys = refreshed.keyset;
+            keysByUri = refreshed.byUri;
+            const retryKv = segKeyUri ? keysByUri.get(segKeyUri) : undefined;
+            const retryKeys: FragmentKeyset = retryKv ? { ...keys, fallback: retryKv } : keys;
+            dec = decryptFragmentDetailed(enc, retryKeys, {
+              extractSamples: true,
+              emitFragmentBytes: true,
+              trexDefaultDuration,
+              trexDefaultSize,
+            });
+            const retryByDesc = groupByDesc(dec.samples, retryKeys.defaultDescIndex ?? defaultDescIndex);
+            const retryUnchecked = [...retryByDesc.keys()].filter((d) => !verifiedDescs.has(d));
+            if (!allPlausible(retryByDesc, retryUnchecked)) {
+              throw new CoreError("crypto", "downloader.decrypt", `decrypted audio failed plausibility check for ${trackId}`);
+            }
+            for (const d of retryUnchecked) verifiedDescs.add(d);
+          } else {
+            for (const d of uncheckedDescs) verifiedDescs.add(d);
           }
         }
-        for (const d of fragDescs) verifiedDescs.add(d);
       }
       if (dec.fragmentBytes) decryptedFragments.push(dec.fragmentBytes);
     }
