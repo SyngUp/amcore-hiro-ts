@@ -1,11 +1,18 @@
-// Pure-TypeScript iTunes MP4 metadata (moov.udta.meta.ilst) encoder
-// with 64-bit integer IDs (cnID/plID/atID/cmID/geID/sfID) aligned with Hiro.
+// Pure-TypeScript iTunes MP4 metadata (moov.udta.meta.ilst) encoder, reader,
+// and faststart / in-place re-tagger aligned with AMDL (mp4.go + go-mp4tag + mp4tag_fast.go)
+// and Hiro 64-bit integer IDs (cnID/plID/atID/cmID/geID/sfID).
 
-import { concat, putU16be, putU32be, putU64be, utf8 } from "../util/bytes.js";
-import { eachBox, readBox } from "./box.js";
+import { concat, fromUtf8, putU16be, putU32be, putU64be, u16be, u32be, u64be, utf8 } from "../util/bytes.js";
+import { eachBox, findChild, readBox, writeBox, type Box } from "./box.js";
 
 export type ItunesAdvisory = 0 | 1 | 2; // 0=none, 1=explicit, 2=clean
 export type MP4IntegerId = number | bigint;
+export type MP4PictureFormat = "auto" | "jpeg" | "png";
+
+export interface MP4Picture {
+  format?: MP4PictureFormat;
+  data: Uint8Array;
+}
 
 export interface MP4TrackTags {
   title?: string;
@@ -18,13 +25,19 @@ export interface MP4TrackTags {
   artistSort?: string;
   composer?: string;
   composerSort?: string;
+  conductor?: string;
+  narrator?: string;
+  description?: string;
   copyright?: string;
   lyrics?: string;
   genre?: string;
+  /** Standard ID3v1 genre code (`gnre` atom, 1-based). */
+  genreId3?: number;
   publisher?: string;
   purchaseDate?: string;
   trackTitle?: string;
   comment?: string;
+  bpm?: number;
   advisory?: ItunesAdvisory;
   /** iTunes media kind (stik): 1=Normal/Music, 6=Music Video, 9=Movie, etc. */
   mediaKind?: number;
@@ -43,14 +56,34 @@ export interface MP4TrackTags {
   trackTotal?: number;
   discNumber?: number;
   discTotal?: number;
+  /** Numeric release year (takes precedence over `date` when > 0, matching go-mp4tag). */
+  year?: number;
   date?: string;
+  /** Primary cover image bytes (convenience alias for single-entry `pictures`). */
   cover?: Uint8Array;
+  /** Multiple embedded artwork images (`covr` multi-data atom, matching go-mp4tag). */
+  pictures?: MP4Picture[];
   custom?: Record<string, string>;
   multiCustom?: Record<string, string[]>;
 }
 
+/**
+ * Multi-value artist custom atom keys replaced (not appended to) during a full
+ * AMDL metadata write so re-tagging never duplicates or leaves stale entries.
+ */
+export const AMDL_MULTI_VALUE_ARTIST_KEYS = ["ARTISTS", "ALBUMARTISTS"] as const;
+
 const MP4_INT32_MAX = 0x7fffffffn;
 const MP4_INT64_MAX = 0x7fffffffffffffffn;
+const MAX_UINT32 = 0xffffffff;
+const DEFAULT_RETAG_FREE_PADDING_BYTES = 16 * 1024;
+const MIN_FREE_BOX_BYTES = 8;
+const MAX_CATALOG_ID_ATOM_BYTES = 64;
+const MAX_READABLE_LYRICS_ATOM_BYTES = 4 * 1024 * 1024;
+
+function readFourCCLatin1(buf: Uint8Array, off: number): string {
+  return String.fromCharCode(buf[off]!, buf[off + 1]!, buf[off + 2]!, buf[off + 3]!);
+}
 
 function boxRaw(fourCC: Uint8Array, payload: Uint8Array): Uint8Array {
   const out = new Uint8Array(8 + payload.byteLength);
@@ -90,6 +123,18 @@ function trknOrDiskAtom(isTrkn: boolean, num: number, total: number): Uint8Array
   return boxStr(isTrkn ? "trkn" : "disk", dataAtom(0x00, val));
 }
 
+function bpmAtom(bpm: number): Uint8Array {
+  const val = new Uint8Array(2);
+  putU16be(val, 0, Math.max(0, Math.min(0xffff, Math.trunc(bpm))));
+  return boxStr("tmpo", dataAtom(0x15, val));
+}
+
+function genreId3Atom(genreCode: number): Uint8Array {
+  const val = new Uint8Array(2);
+  putU16be(val, 0, Math.max(0, Math.min(0xffff, Math.trunc(genreCode))));
+  return boxStr("gnre", dataAtom(0x00, val));
+}
+
 function byteAtom(fourCC: string, val: number): Uint8Array {
   return boxStr(fourCC, dataAtom(0x15, new Uint8Array([val & 0xff])));
 }
@@ -107,6 +152,8 @@ function parsePositiveBigInt(v?: MP4IntegerId): bigint | null {
 /**
  * Encodes a big-endian signed integer `data` atom (type 0x15), automatically
  * widening from 4 bytes to 8 bytes when the value exceeds 2^31 - 1 (Hiro 697784e).
+ * For `plID` (`minBytes = 8`), 32-bit IDs encode with 4 leading zero bytes + 4-byte BE int,
+ * matching `go-mp4tag`'s `writeItunesAlbumID` byte-for-byte.
  */
 function integerDataAtom(fourCC: string, value: bigint, minBytes: 4 | 8 = 4): Uint8Array {
   const width = value > MP4_INT32_MAX ? 8 : minBytes;
@@ -119,14 +166,27 @@ function integerDataAtom(fourCC: string, value: bigint, minBytes: 4 | 8 = 4): Ui
   return boxStr(fourCC, dataAtom(0x15, val));
 }
 
-function coverAtom(cover: Uint8Array): Uint8Array {
+function detectPictureDataType(pic: MP4Picture): number {
+  if (pic.format === "png") return 0x0e;
+  if (pic.format === "jpeg") return 0x0d;
+  const d = pic.data;
   const isPng =
-    cover.byteLength >= 4 &&
-    cover[0] === 0x89 &&
-    cover[1] === 0x50 &&
-    cover[2] === 0x4e &&
-    cover[3] === 0x47;
-  return boxStr("covr", dataAtom(isPng ? 0x0e : 0x0d, cover));
+    d.byteLength >= 4 &&
+    d[0] === 0x89 &&
+    d[1] === 0x50 &&
+    d[2] === 0x4e &&
+    d[3] === 0x47;
+  return isPng ? 0x0e : 0x0d;
+}
+
+function picturesAtom(pictures: readonly MP4Picture[]): Uint8Array | null {
+  const dataParts: Uint8Array[] = [];
+  for (const pic of pictures) {
+    if (!pic.data || pic.data.byteLength === 0) continue;
+    dataParts.push(dataAtom(detectPictureDataType(pic), pic.data));
+  }
+  if (dataParts.length === 0) return null;
+  return boxStr("covr", concat(...dataParts));
 }
 
 function freeformAtom(name: string, values: string[]): Uint8Array {
@@ -137,7 +197,44 @@ function freeformAtom(name: string, values: string[]): Uint8Array {
   return boxStr("----", concat(...parts));
 }
 
-export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
+/**
+ * Writes `key` as a single multi-value iTunes freeform atom (one UTF-8 `data` sub-atom
+ * per value, MusicBrainz Picard / TagLib / AMDL convention) whenever `values` contains
+ * more than one non-empty entry.
+ */
+export function setMultiValueCustom(
+  custom: Record<string, string>,
+  multiCustom: Record<string, string[]>,
+  key: string,
+  values?: readonly string[],
+): void {
+  if (!values || values.length === 0) return;
+  const clean: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (trimmed) clean.push(trimmed);
+  }
+  if (clean.length <= 1) return;
+  const upperKey = key.toUpperCase();
+  custom[upperKey] = clean[0]!;
+  multiCustom[upperKey] = clean.slice(1);
+}
+
+function normalizePictures(tags: MP4TrackTags): MP4Picture[] {
+  if (tags.pictures && tags.pictures.length > 0) {
+    return tags.pictures.filter((p) => p.data && p.data.byteLength > 0);
+  }
+  if (tags.cover && tags.cover.byteLength > 0) {
+    return [{ format: "auto", data: tags.cover }];
+  }
+  return [];
+}
+
+/**
+ * Encodes `MP4TrackTags` into a canonical `ilst` box matching AMDL's `go-mp4tag` + `cnID`
+ * atom ordering and wire format (plus Hiro extended tags when populated).
+ */
+export function buildIlstBox(tags: MP4TrackTags, rawPreservedCnIdAtom?: Uint8Array): Uint8Array {
   const atoms: Uint8Array[] = [];
 
   if (tags.title) atoms.push(textAtom("nam", tags.title, true));
@@ -148,15 +245,18 @@ export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
   if (tags.albumArtistSort) atoms.push(textAtom("soaa", tags.albumArtistSort, false));
   if (tags.artist) atoms.push(textAtom("ART", tags.artist, true));
   if (tags.artistSort) atoms.push(textAtom("soar", tags.artistSort, false));
+  if (tags.comment) atoms.push(textAtom("cmt", tags.comment, true));
   if (tags.composer) atoms.push(textAtom("wrt", tags.composer, true));
   if (tags.composerSort) atoms.push(textAtom("soco", tags.composerSort, false));
   if (tags.copyright) atoms.push(textAtom("cprt", tags.copyright, false));
   if (tags.lyrics) atoms.push(textAtom("lyr", tags.lyrics, true));
   if (tags.genre) atoms.push(textAtom("gen", tags.genre, true));
+  if (tags.description) atoms.push(textAtom("desc", tags.description, false));
   if (tags.publisher) atoms.push(textAtom("pub", tags.publisher, true));
+  if (tags.conductor) atoms.push(textAtom("con", tags.conductor, true));
+  if (tags.narrator) atoms.push(textAtom("nrt", tags.narrator, true));
   if (tags.purchaseDate) atoms.push(textAtom("purd", tags.purchaseDate, false));
   if (tags.trackTitle) atoms.push(textAtom("trk", tags.trackTitle, true));
-  if (tags.comment) atoms.push(textAtom("cmt", tags.comment, true));
 
   if (tags.advisory) atoms.push(byteAtom("rtng", tags.advisory));
   if (tags.mediaKind !== undefined && tags.mediaKind > 0) atoms.push(byteAtom("stik", tags.mediaKind));
@@ -181,8 +281,30 @@ export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
   if ((tags.discNumber ?? 0) > 0 || (tags.discTotal ?? 0) > 0) {
     atoms.push(trknOrDiskAtom(false, tags.discNumber ?? 0, tags.discTotal ?? 0));
   }
-  if (tags.date) atoms.push(textAtom("day", tags.date, true));
-  if (tags.cover && tags.cover.byteLength > 0) atoms.push(coverAtom(tags.cover));
+  if (tags.bpm !== undefined && tags.bpm > 0) {
+    atoms.push(bpmAtom(tags.bpm));
+  }
+  if (tags.year !== undefined && tags.year > 0) {
+    atoms.push(textAtom("day", String(Math.trunc(tags.year)), true));
+  } else if (tags.date) {
+    atoms.push(textAtom("day", tags.date, true));
+  }
+  if (tags.genreId3 !== undefined && tags.genreId3 > 0) {
+    atoms.push(genreId3Atom(tags.genreId3));
+  }
+
+  // Case-insensitive lookup map for multiCustom extras
+  const multiByUpper = new Map<string, string[]>();
+  if (tags.multiCustom) {
+    for (const [rawKey, vals] of Object.entries(tags.multiCustom)) {
+      const key = rawKey.toUpperCase();
+      const clean = vals.map((s) => s.trim()).filter(Boolean);
+      if (clean.length === 0) continue;
+      const existing = multiByUpper.get(key);
+      if (existing) existing.push(...clean);
+      else multiByUpper.set(key, clean);
+    }
+  }
 
   const writtenCustom = new Set<string>();
   if (tags.custom) {
@@ -190,7 +312,8 @@ export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
       const val = rawVal?.trim();
       if (!val) continue;
       const key = rawKey.toUpperCase();
-      const extras = (tags.multiCustom?.[key] ?? []).filter((s) => s.trim() !== "");
+      if (writtenCustom.has(key)) continue;
+      const extras = multiByUpper.get(key) ?? [];
       atoms.push(freeformAtom(key, [val, ...extras]));
       writtenCustom.add(key);
     }
@@ -199,26 +322,36 @@ export function buildIlstBox(tags: MP4TrackTags): Uint8Array {
     atoms.push(freeformAtom("BARCODE", [tags.barcode.trim()]));
     writtenCustom.add("BARCODE");
   }
-  if (tags.multiCustom) {
-    for (const [rawKey, vals] of Object.entries(tags.multiCustom)) {
-      const key = rawKey.toUpperCase();
-      if (writtenCustom.has(key)) continue;
-      const clean = vals.map((s) => s.trim()).filter(Boolean);
-      if (clean.length > 0) atoms.push(freeformAtom(key, clean));
-    }
+  for (const [key, vals] of multiByUpper) {
+    if (writtenCustom.has(key)) continue;
+    atoms.push(freeformAtom(key, vals));
+    writtenCustom.add(key);
   }
+
+  const covr = picturesAtom(normalizePictures(tags));
+  if (covr) atoms.push(covr);
+
+  // cnID sits at the end of ilst, matching AMDL's injectMP4CatalogIDAtom.
   const cnId = parsePositiveBigInt(tags.catalogId);
-  if (cnId !== null) atoms.push(integerDataAtom("cnID", cnId, 4));
+  if (cnId !== null) {
+    atoms.push(integerDataAtom("cnID", cnId, 4));
+  } else if (rawPreservedCnIdAtom && rawPreservedCnIdAtom.byteLength >= 8) {
+    atoms.push(rawPreservedCnIdAtom);
+  }
 
   return boxStr("ilst", concat(...atoms));
 }
 
-export function buildUdtaMetaBox(tags: MP4TrackTags, existingUdta?: Uint8Array): Uint8Array {
+export function buildUdtaMetaBox(
+  tags: MP4TrackTags,
+  existingUdta?: Uint8Array,
+  rawPreservedCnIdAtom?: Uint8Array,
+): Uint8Array {
   const hdlrPayload = new Uint8Array(25);
   hdlrPayload.set(utf8("mdir"), 8);
   hdlrPayload.set(utf8("appl"), 12);
   const hdlr = boxStr("hdlr", hdlrPayload);
-  const ilst = buildIlstBox(tags);
+  const ilst = buildIlstBox(tags, rawPreservedCnIdAtom);
   const metaPayload = concat(new Uint8Array(4), hdlr, ilst);
   const meta = boxStr("meta", metaPayload);
 
@@ -239,4 +372,775 @@ export function buildUdtaMetaBox(tags: MP4TrackTags, existingUdta?: Uint8Array):
   }
   udtaChildren.push(meta);
   return boxStr("udta", concat(...udtaChildren));
+}
+
+// ---------------------------------------------------------------------------
+// MP4 Tag Readers (aligned with AMDL mp4tag_fast.go + go-mp4tag/read.go)
+// ---------------------------------------------------------------------------
+
+function locateIlstInMoov(buf: Uint8Array, moovStart: number, moovEnd: number): Box | null {
+  const udta = findChild(buf, moovStart, moovEnd, "udta");
+  if (!udta) return null;
+  const meta = findChild(buf, udta.dataStart, udta.end, "meta");
+  if (!meta || meta.dataStart + 4 > meta.end) return null;
+  return findChild(buf, meta.dataStart + 4, meta.end, "ilst");
+}
+
+function readDataSubAtom(buf: Uint8Array, parent: Box): { typeIndicator: number; value: Uint8Array } | null {
+  const d = findChild(buf, parent.dataStart, parent.end, "data");
+  if (!d || d.dataStart + 8 > d.end) return null;
+  return {
+    typeIndicator: u32be(buf, d.dataStart),
+    value: buf.subarray(d.dataStart + 8, d.end),
+  };
+}
+
+function decodeSignedIntegerId(val: Uint8Array): MP4IntegerId | undefined {
+  if (val.byteLength === 4) {
+    const dv = new DataView(val.buffer, val.byteOffset, val.byteLength);
+    const v = dv.getInt32(0, false);
+    return v > 0 ? v : undefined;
+  }
+  if (val.byteLength === 8) {
+    const dv = new DataView(val.buffer, val.byteOffset, val.byteLength);
+    const v = dv.getBigInt64(0, false);
+    if (v <= 0n) return undefined;
+    return v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v;
+  }
+  return undefined;
+}
+
+/** Parses `moov.udta.meta.ilst` directly from a `moov` box or full MP4 buffer. */
+export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
+  const tags: MP4TrackTags = {};
+  let moov: Box | null = null;
+  try {
+    moov = findChild(mp4OrMoov, 0, mp4OrMoov.byteLength, "moov");
+  } catch {
+    return tags;
+  }
+  if (!moov) return tags;
+  let ilst: Box | null = null;
+  try {
+    ilst = locateIlstInMoov(mp4OrMoov, moov.dataStart, moov.end);
+  } catch {
+    return tags;
+  }
+  if (!ilst) return tags;
+
+  const custom: Record<string, string> = {};
+  const multiCustom: Record<string, string[]> = {};
+  const pictures: MP4Picture[] = [];
+
+  for (let off = ilst.dataStart; off < ilst.end; ) {
+    let atom: Box;
+    try {
+      atom = readBox(mp4OrMoov, off, ilst.end);
+    } catch {
+      break;
+    }
+    const fourCC = readFourCCLatin1(mp4OrMoov, atom.start + 4);
+    off = atom.end;
+
+    if (fourCC === "----") {
+      let name = "";
+      const values: string[] = [];
+      eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
+        if (child.type === "name" && child.dataStart + 4 <= child.end) {
+          name = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end)).toUpperCase();
+        } else if (child.type === "data" && child.dataStart + 8 <= child.end) {
+          values.push(fromUtf8(mp4OrMoov.subarray(child.dataStart + 8, child.end)));
+        }
+      });
+      if (name && values.length > 0) {
+        if (custom[name] === undefined) {
+          custom[name] = values[0]!;
+          if (values.length > 1) {
+            multiCustom[name] = values.slice(1);
+          }
+        } else {
+          if (!multiCustom[name]) multiCustom[name] = [];
+          multiCustom[name]!.push(...values);
+        }
+      }
+      continue;
+    }
+
+    if (fourCC === "covr") {
+      eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
+        if (child.type !== "data" || child.dataStart + 8 > child.end) return;
+        const typeInd = u32be(mp4OrMoov, child.dataStart);
+        const data = mp4OrMoov.slice(child.dataStart + 8, child.end);
+        if (data.byteLength === 0) return;
+        const format: MP4PictureFormat = typeInd === 0x0e ? "png" : typeInd === 0x0d ? "jpeg" : "auto";
+        pictures.push({ format, data });
+      });
+      continue;
+    }
+
+    const d = readDataSubAtom(mp4OrMoov, atom);
+    if (!d) continue;
+    const { value } = d;
+
+    switch (fourCC) {
+      case "\xa9nam":
+        tags.title = fromUtf8(value);
+        break;
+      case "sonm":
+        tags.titleSort = fromUtf8(value);
+        break;
+      case "\xa9alb":
+        tags.album = fromUtf8(value);
+        break;
+      case "soal":
+        tags.albumSort = fromUtf8(value);
+        break;
+      case "aART":
+        tags.albumArtist = fromUtf8(value);
+        break;
+      case "soaa":
+        tags.albumArtistSort = fromUtf8(value);
+        break;
+      case "\xa9ART":
+        tags.artist = fromUtf8(value);
+        break;
+      case "soar":
+        tags.artistSort = fromUtf8(value);
+        break;
+      case "\xa9cmt":
+        tags.comment = fromUtf8(value);
+        break;
+      case "\xa9wrt":
+        tags.composer = fromUtf8(value);
+        break;
+      case "soco":
+        tags.composerSort = fromUtf8(value);
+        break;
+      case "cprt":
+        tags.copyright = fromUtf8(value);
+        break;
+      case "\xa9lyr":
+        tags.lyrics = fromUtf8(value);
+        break;
+      case "\xa9gen":
+        tags.genre = fromUtf8(value);
+        break;
+      case "desc":
+        tags.description = fromUtf8(value);
+        break;
+      case "\xa9pub":
+        tags.publisher = fromUtf8(value);
+        break;
+      case "\xa9con":
+        tags.conductor = fromUtf8(value);
+        break;
+      case "\xa9nrt":
+        tags.narrator = fromUtf8(value);
+        break;
+      case "purd":
+        tags.purchaseDate = fromUtf8(value);
+        break;
+      case "\xa9trk":
+        tags.trackTitle = fromUtf8(value);
+        break;
+      case "\xa9day":
+        tags.date = fromUtf8(value);
+        break;
+      case "rtng":
+        if (value.byteLength >= 1) {
+          const v = value[0]!;
+          if (v === 1 || v === 2) tags.advisory = v;
+        }
+        break;
+      case "stik":
+        if (value.byteLength >= 1) tags.mediaKind = value[0]!;
+        break;
+      case "hdvd":
+        if (value.byteLength >= 1) tags.hdVideo = value[0]!;
+        break;
+      case "cpil":
+        if (value.byteLength >= 1 && value[0]! !== 0) tags.compilation = true;
+        break;
+      case "pgap":
+        if (value.byteLength >= 1 && value[0]! !== 0) tags.gapless = true;
+        break;
+      case "tmpo":
+        if (value.byteLength >= 2) tags.bpm = u16be(value, 0);
+        break;
+      case "gnre":
+        if (value.byteLength >= 2) tags.genreId3 = u16be(value, 0);
+        break;
+      case "trkn":
+        if (value.byteLength >= 6) {
+          tags.trackNumber = u16be(value, 2);
+          tags.trackTotal = u16be(value, 4);
+        }
+        break;
+      case "disk":
+        if (value.byteLength >= 6) {
+          tags.discNumber = u16be(value, 2);
+          tags.discTotal = u16be(value, 4);
+        }
+        break;
+      case "plID":
+        tags.itunesAlbumId = decodeSignedIntegerId(value);
+        break;
+      case "atID":
+        tags.itunesArtistId = decodeSignedIntegerId(value);
+        break;
+      case "cnID":
+        tags.catalogId = decodeSignedIntegerId(value);
+        break;
+      case "cmID":
+        tags.composerId = decodeSignedIntegerId(value);
+        break;
+      case "geID":
+        tags.genreId = decodeSignedIntegerId(value);
+        break;
+      case "sfID":
+        tags.storefrontId = decodeSignedIntegerId(value);
+        break;
+    }
+  }
+
+  if (Object.keys(custom).length > 0) tags.custom = custom;
+  if (Object.keys(multiCustom).length > 0) tags.multiCustom = multiCustom;
+  if (pictures.length > 0) {
+    tags.pictures = pictures;
+    tags.cover = pictures[0]!.data;
+  }
+  return tags;
+}
+
+/**
+ * Reads the embedded iTunes lyrics atom (`moov.udta.meta.ilst.©lyr`) directly via box headers,
+ * matching AMDL's `readMP4Lyrics`. Returns `{ lyrics: "", ok: true }` when valid MP4 lacks `©lyr`.
+ */
+export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boolean } {
+  try {
+    const moov = findChild(mp4Bytes, 0, mp4Bytes.byteLength, "moov");
+    if (!moov) return { lyrics: "", ok: false };
+    const udta = findChild(mp4Bytes, moov.dataStart, moov.end, "udta");
+    if (!udta) return { lyrics: "", ok: true };
+    const meta = findChild(mp4Bytes, udta.dataStart, udta.end, "meta");
+    if (!meta) return { lyrics: "", ok: true };
+    if (meta.dataStart + 4 > meta.end) return { lyrics: "", ok: false };
+    const ilst = findChild(mp4Bytes, meta.dataStart + 4, meta.end, "ilst");
+    if (!ilst) return { lyrics: "", ok: true };
+
+    for (let off = ilst.dataStart; off < ilst.end; ) {
+      const atom = readBox(mp4Bytes, off, ilst.end);
+      if (readFourCCLatin1(mp4Bytes, atom.start + 4) === "\xa9lyr") {
+        const d = readDataSubAtom(mp4Bytes, atom);
+        if (!d || d.typeIndicator !== 1 || d.value.byteLength > MAX_READABLE_LYRICS_ATOM_BYTES) {
+          return { lyrics: "", ok: false };
+        }
+        return { lyrics: fromUtf8(d.value), ok: true };
+      }
+      off = atom.end;
+    }
+    return { lyrics: "", ok: true };
+  } catch {
+    return { lyrics: "", ok: false };
+  }
+}
+
+/** Returns the raw `moov.udta.meta.ilst.cnID` atom bytes (matching AMDL `readMP4CatalogIDAtom`). */
+export function readMP4CatalogIdAtom(mp4OrMoov: Uint8Array): Uint8Array | null {
+  try {
+    const moov = findChild(mp4OrMoov, 0, mp4OrMoov.byteLength, "moov");
+    if (!moov) return null;
+    const ilst = locateIlstInMoov(mp4OrMoov, moov.dataStart, moov.end);
+    if (!ilst) return null;
+    const cn = findChild(mp4OrMoov, ilst.dataStart, ilst.end, "cnID");
+    if (!cn || cn.size < 8 || cn.size > MAX_CATALOG_ID_ATOM_BYTES) return null;
+    return mp4OrMoov.slice(cn.start, cn.end);
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the iTunes catalog ID (`cnID`) as a positive `bigint` (supports both 32-bit and 64-bit). */
+export function readMP4CatalogId(mp4OrMoov: Uint8Array): bigint | null {
+  const atom = readMP4CatalogIdAtom(mp4OrMoov);
+  if (!atom) return null;
+  try {
+    const box = readBox(atom, 0, atom.byteLength);
+    const d = readDataSubAtom(atom, box);
+    if (!d) return null;
+    const id = decodeSignedIntegerId(d.value);
+    if (id === undefined) return null;
+    return typeof id === "bigint" ? id : BigInt(id);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Faststart / In-Place Re-Tagger (pure-TS mirror of AMDL mp4tag_fast.go)
+// ---------------------------------------------------------------------------
+
+export interface RetagMP4Options {
+  /** Merge incoming tags over existing tags (default true, matching go-mp4tag). */
+  merge?: boolean;
+  /**
+   * Custom freeform keys to replace completely rather than appending to when merging
+   * (e.g. `AMDL_MULTI_VALUE_ARTIST_KEYS` = `["ARTISTS", "ALBUMARTISTS"]`).
+   */
+  replaceCustomKeys?: readonly string[];
+  /** Explicit tag fields to clear before merging (e.g. `"lyrics"`, `"allpictures"`, `"allcustom"`, `"custom:KEY"`). */
+  deleteFields?: readonly string[];
+  /** Free padding box size after `moov` when rebuilding in faststart mode. Default 16 KiB. */
+  freePaddingBytes?: number;
+  /** Reuse existing `[moov][free...]` head slot in-place when it fits without shifting `mdat`. Default true. */
+  preferInPlace?: boolean;
+}
+
+export type RetagMP4Mode = "in-place-head" | "stream-faststart";
+
+export interface RetagMP4Result {
+  data: Uint8Array;
+  mode: RetagMP4Mode;
+}
+
+function mergeTags(
+  existing: MP4TrackTags,
+  incoming: MP4TrackTags,
+  deleteFields: readonly string[] = [],
+  replaceCustomKeys: readonly string[] = [],
+): MP4TrackTags {
+  const del = new Set(deleteFields.map((s) => s.toLowerCase()));
+  const out: MP4TrackTags = del.has("alltags")
+    ? { pictures: existing.pictures, cover: existing.cover }
+    : {
+        ...existing,
+        custom: existing.custom ? { ...existing.custom } : undefined,
+        multiCustom: existing.multiCustom
+          ? Object.fromEntries(Object.entries(existing.multiCustom).map(([k, v]) => [k, [...v]]))
+          : undefined,
+        pictures: existing.pictures ? [...existing.pictures] : undefined,
+      };
+
+  if (del.has("allcustom")) out.custom = undefined;
+  if (del.has("allothercustom")) out.multiCustom = undefined;
+  if (del.has("allpictures")) {
+    out.pictures = undefined;
+    out.cover = undefined;
+  }
+  if (del.has("title")) out.title = undefined;
+  if (del.has("titlesort")) out.titleSort = undefined;
+  if (del.has("album")) out.album = undefined;
+  if (del.has("albumsort")) out.albumSort = undefined;
+  if (del.has("albumartist")) out.albumArtist = undefined;
+  if (del.has("albumartistsort")) out.albumArtistSort = undefined;
+  if (del.has("artist")) out.artist = undefined;
+  if (del.has("artistsort")) out.artistSort = undefined;
+  if (del.has("composer")) out.composer = undefined;
+  if (del.has("composersort")) out.composerSort = undefined;
+  if (del.has("conductor")) out.conductor = undefined;
+  if (del.has("narrator")) out.narrator = undefined;
+  if (del.has("description")) out.description = undefined;
+  if (del.has("copyright")) out.copyright = undefined;
+  if (del.has("lyrics")) out.lyrics = undefined;
+  if (del.has("genre") || del.has("customgenre")) out.genre = undefined;
+  if (del.has("genreid3")) out.genreId3 = undefined;
+  if (del.has("publisher")) out.publisher = undefined;
+  if (del.has("comment")) out.comment = undefined;
+  if (del.has("bpm")) out.bpm = undefined;
+  if (del.has("date")) out.date = undefined;
+  if (del.has("year")) out.year = undefined;
+  if (del.has("tracknumber")) out.trackNumber = undefined;
+  if (del.has("tracktotal")) out.trackTotal = undefined;
+  if (del.has("discnumber") || del.has("disknumber")) out.discNumber = undefined;
+  if (del.has("disctotal") || del.has("disktotal")) out.discTotal = undefined;
+  if (del.has("itunesadvisory")) out.advisory = undefined;
+  if (del.has("itunesalbumid")) out.itunesAlbumId = undefined;
+  if (del.has("itunesartistid")) out.itunesArtistId = undefined;
+  if (del.has("catalogid")) out.catalogId = undefined;
+
+  for (const rawKey of replaceCustomKeys) {
+    const key = rawKey.toUpperCase();
+    if (out.custom) delete out.custom[key];
+    if (out.multiCustom) delete out.multiCustom[key];
+  }
+  for (const d of del) {
+    if (d.startsWith("custom:")) {
+      const key = d.slice("custom:".length).toUpperCase();
+      if (out.custom) delete out.custom[key];
+      if (out.multiCustom) delete out.multiCustom[key];
+    }
+  }
+
+  // Apply non-empty incoming scalar fields.
+  if (incoming.title) out.title = incoming.title;
+  if (incoming.titleSort) out.titleSort = incoming.titleSort;
+  if (incoming.album) out.album = incoming.album;
+  if (incoming.albumSort) out.albumSort = incoming.albumSort;
+  if (incoming.albumArtist) out.albumArtist = incoming.albumArtist;
+  if (incoming.albumArtistSort) out.albumArtistSort = incoming.albumArtistSort;
+  if (incoming.artist) out.artist = incoming.artist;
+  if (incoming.artistSort) out.artistSort = incoming.artistSort;
+  if (incoming.composer) out.composer = incoming.composer;
+  if (incoming.composerSort) out.composerSort = incoming.composerSort;
+  if (incoming.conductor) out.conductor = incoming.conductor;
+  if (incoming.narrator) out.narrator = incoming.narrator;
+  if (incoming.description) out.description = incoming.description;
+  if (incoming.copyright) out.copyright = incoming.copyright;
+  if (incoming.lyrics) out.lyrics = incoming.lyrics;
+  if (incoming.genre) out.genre = incoming.genre;
+  if (incoming.genreId3 !== undefined && incoming.genreId3 > 0) out.genreId3 = incoming.genreId3;
+  if (incoming.publisher) out.publisher = incoming.publisher;
+  if (incoming.purchaseDate) out.purchaseDate = incoming.purchaseDate;
+  if (incoming.trackTitle) out.trackTitle = incoming.trackTitle;
+  if (incoming.comment) out.comment = incoming.comment;
+  if (incoming.bpm !== undefined && incoming.bpm > 0) out.bpm = incoming.bpm;
+  if (incoming.advisory) out.advisory = incoming.advisory;
+  if (incoming.mediaKind !== undefined && incoming.mediaKind > 0) out.mediaKind = incoming.mediaKind;
+  if (incoming.hdVideo !== undefined && incoming.hdVideo > 0) out.hdVideo = incoming.hdVideo;
+  if (incoming.compilation) out.compilation = true;
+  if (incoming.gapless) out.gapless = true;
+  if (incoming.itunesAlbumId !== undefined) out.itunesAlbumId = incoming.itunesAlbumId;
+  if (incoming.itunesArtistId !== undefined) out.itunesArtistId = incoming.itunesArtistId;
+  if (incoming.catalogId !== undefined) out.catalogId = incoming.catalogId;
+  if (incoming.composerId !== undefined) out.composerId = incoming.composerId;
+  if (incoming.genreId !== undefined) out.genreId = incoming.genreId;
+  if (incoming.storefrontId !== undefined) out.storefrontId = incoming.storefrontId;
+  if (incoming.barcode) out.barcode = incoming.barcode;
+  if ((incoming.trackNumber ?? 0) > 0) out.trackNumber = incoming.trackNumber;
+  if ((incoming.trackTotal ?? 0) > 0) out.trackTotal = incoming.trackTotal;
+  if ((incoming.discNumber ?? 0) > 0) out.discNumber = incoming.discNumber;
+  if ((incoming.discTotal ?? 0) > 0) out.discTotal = incoming.discTotal;
+  if (incoming.year !== undefined && incoming.year > 0) out.year = incoming.year;
+  if (incoming.date) out.date = incoming.date;
+
+  if (incoming.custom) {
+    const mergedCustom = out.custom ?? {};
+    for (const [rawKey, val] of Object.entries(incoming.custom)) {
+      const key = rawKey.toUpperCase();
+      if (del.has(`custom:${key.toLowerCase()}`)) continue;
+      if (val.trim() !== "") mergedCustom[key] = val;
+    }
+    out.custom = Object.keys(mergedCustom).length > 0 ? mergedCustom : undefined;
+  }
+  if (incoming.multiCustom) {
+    const mergedMulti = out.multiCustom ?? {};
+    for (const [rawKey, vals] of Object.entries(incoming.multiCustom)) {
+      const key = rawKey.toUpperCase();
+      if (del.has(`custom:${key.toLowerCase()}`)) continue;
+      const clean = vals.map((s) => s.trim()).filter(Boolean);
+      if (clean.length === 0) continue;
+      mergedMulti[key] = mergedMulti[key] ? [...mergedMulti[key]!, ...clean] : clean;
+    }
+    out.multiCustom = Object.keys(mergedMulti).length > 0 ? mergedMulti : undefined;
+  }
+
+  const incomingPics = normalizePictures(incoming);
+  if (incomingPics.length > 0) {
+    const existingPics = normalizePictures(out);
+    const mergedPics = [...existingPics, ...incomingPics];
+    out.pictures = mergedPics;
+    out.cover = mergedPics[0]!.data;
+  }
+
+  return out;
+}
+
+function replaceMoovUdta(origMoov: Uint8Array, newUdta: Uint8Array): Uint8Array {
+  const m = readBox(origMoov, 0, origMoov.byteLength);
+  if (m.type !== "moov" || m.header !== 8) {
+    throw new Error("retag: unsupported non-32-bit moov box");
+  }
+  const children: Uint8Array[] = [];
+  let replaced = false;
+  eachBox(origMoov, m.dataStart, m.end, (child) => {
+    if (child.type === "udta" && !replaced) {
+      children.push(newUdta);
+      replaced = true;
+    } else if (child.type !== "udta") {
+      children.push(origMoov.slice(child.start, child.end));
+    }
+  });
+  if (!replaced) children.push(newUdta);
+  return writeBox("moov", concat(...children));
+}
+
+interface BoxOffsetSpan {
+  oldStart: bigint;
+  oldEnd: bigint;
+  newStart: bigint;
+}
+
+function mapChunkOffset(oldOff: bigint, spans: readonly BoxOffsetSpan[]): bigint {
+  for (const sp of spans) {
+    if (oldOff >= sp.oldStart && oldOff < sp.oldEnd) {
+      return sp.newStart + (oldOff - sp.oldStart);
+    }
+  }
+  for (const sp of spans) {
+    if (oldOff === sp.oldEnd) {
+      return sp.newStart + (oldOff - sp.oldStart);
+    }
+  }
+  throw new Error(`retag: chunk offset ${oldOff} lies outside kept boxes`);
+}
+
+function rebuildStblChunkOffsets(stbl: Uint8Array, spans: readonly BoxOffsetSpan[]): Uint8Array {
+  const b = readBox(stbl, 0, stbl.byteLength);
+  const children: Uint8Array[] = [];
+  eachBox(stbl, b.dataStart, b.end, (child) => {
+    if (child.type !== "stco" && child.type !== "co64") {
+      children.push(stbl.slice(child.start, child.end));
+      return;
+    }
+    if (child.header !== 8 || child.dataStart + 8 > child.end) {
+      throw new Error("retag: malformed chunk offset box");
+    }
+    const count = u32be(stbl, child.dataStart + 4);
+    const width = child.type === "co64" ? 8 : 4;
+    if (child.dataStart + 8 + count * width > child.end) {
+      throw new Error("retag: truncated chunk offset table");
+    }
+    const verFlags = stbl.subarray(child.dataStart, child.dataStart + 4);
+    const mapped: bigint[] = [];
+    let maxOff = 0n;
+    for (let i = 0; i < count; i++) {
+      const pos = child.dataStart + 8 + i * width;
+      const oldOff = child.type === "co64" ? u64be(stbl, pos) : BigInt(u32be(stbl, pos));
+      const newOff = mapChunkOffset(oldOff, spans);
+      mapped.push(newOff);
+      if (newOff > maxOff) maxOff = newOff;
+    }
+    if (maxOff > 0xffffffffn) {
+      const body = new Uint8Array(8 + count * 8);
+      body.set(verFlags, 0);
+      putU32be(body, 4, count);
+      for (let i = 0; i < count; i++) putU64be(body, 8 + i * 8, mapped[i]!);
+      children.push(writeBox("co64", body));
+    } else {
+      const body = new Uint8Array(8 + count * 4);
+      body.set(verFlags, 0);
+      putU32be(body, 4, count);
+      for (let i = 0; i < count; i++) putU32be(body, 8 + i * 4, Number(mapped[i]!));
+      children.push(writeBox("stco", body));
+    }
+  });
+  return writeBox("stbl", concat(...children));
+}
+
+function rebuildContainerChild(
+  boxBytes: Uint8Array,
+  targetType: string,
+  fn: (childBytes: Uint8Array) => Uint8Array,
+): Uint8Array {
+  const b = readBox(boxBytes, 0, boxBytes.byteLength);
+  const children: Uint8Array[] = [];
+  eachBox(boxBytes, b.dataStart, b.end, (child) => {
+    const raw = boxBytes.slice(child.start, child.end);
+    children.push(child.type === targetType ? fn(raw) : raw);
+  });
+  return writeBox(b.type, concat(...children));
+}
+
+function rebuildMoovOffsets(moov: Uint8Array, spans: readonly BoxOffsetSpan[]): Uint8Array {
+  return rebuildContainerChild(moov, "trak", (trak) =>
+    rebuildContainerChild(trak, "mdia", (mdia) =>
+      rebuildContainerChild(mdia, "minf", (minf) =>
+        rebuildContainerChild(minf, "stbl", (stbl) => rebuildStblChunkOffsets(stbl, spans)),
+      ),
+    ),
+  );
+}
+
+function countChunkOffsetTables(moov: Uint8Array): number {
+  let count = 0;
+  const walk = (start: number, end: number) => {
+    eachBox(moov, start, end, (b) => {
+      if (b.type === "stco" || b.type === "co64") count++;
+      else if (b.type === "trak" || b.type === "mdia" || b.type === "minf" || b.type === "stbl") {
+        walk(b.dataStart, b.end);
+      }
+    });
+  };
+  walk(8, moov.byteLength);
+  return count;
+}
+
+function remapMoovChunkOffsetsForFaststart(
+  origMoov: Uint8Array,
+  ftypSize: bigint,
+  freePaddingBytes: bigint,
+  keptBoxes: readonly Box[],
+): Uint8Array {
+  let assumedMoovLen = BigInt(origMoov.byteLength);
+  const maxIters = Math.max(8, countChunkOffsetTables(origMoov) + 4);
+  for (let iter = 0; iter < maxIters; iter++) {
+    let cursor = ftypSize + assumedMoovLen + freePaddingBytes;
+    const spans: BoxOffsetSpan[] = keptBoxes.map((b) => {
+      const sp: BoxOffsetSpan = {
+        oldStart: BigInt(b.start),
+        oldEnd: BigInt(b.end),
+        newStart: cursor,
+      };
+      cursor += BigInt(b.size);
+      return sp;
+    });
+    const rebuilt = rebuildMoovOffsets(origMoov, spans);
+    if (BigInt(rebuilt.byteLength) === assumedMoovLen) {
+      return rebuilt;
+    }
+    assumedMoovLen = BigInt(rebuilt.byteLength);
+  }
+  throw new Error("retag: chunk offset table failed to converge during faststart remux");
+}
+
+/**
+ * Re-tags an existing progressive M4A/MP4 buffer with AMDL's canonical faststart layout:
+ * - Fast path 1 (`in-place-head`): when input already has `ftyp -> moov -> [free/skip...] -> mdat`
+ *   and the updated `moov` fits in `oldMoov + adjacentFree` with `rem === 0` or `rem >= 8`,
+ *   replaces `[moov][free]` in-place without shifting `mdat` or rewriting `stco`/`co64`.
+ * - Fast path 2 (`stream-faststart`): rebuilds `ftyp -> moov(remapped stco/co64) -> free(16 KiB) -> keptBoxes`,
+ *   preserving trailing boxes, `moov/udta` non-`meta` boxes (e.g. `swre`), raw `cnID`, and
+ *   automatically upgrading/downgrading `stco <-> co64` to fixed-point convergence.
+ */
+export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP4Options = {}): RetagMP4Result {
+  const merge = opts.merge ?? true;
+  const preferInPlace = opts.preferInPlace ?? true;
+  const freePaddingBytes = opts.freePaddingBytes ?? DEFAULT_RETAG_FREE_PADDING_BYTES;
+  if (
+    freePaddingBytes !== 0 &&
+    (!Number.isInteger(freePaddingBytes) || freePaddingBytes < MIN_FREE_BOX_BYTES || freePaddingBytes > MAX_UINT32)
+  ) {
+    throw new Error(`retag: freePaddingBytes must be 0 or between ${MIN_FREE_BOX_BYTES} and ${MAX_UINT32}`);
+  }
+
+  const boxes: Box[] = [];
+  eachBox(mp4Bytes, 0, mp4Bytes.byteLength, (b) => boxes.push(b));
+
+  let ftyp: Box | null = null;
+  let moov: Box | null = null;
+  let ftypCount = 0;
+  let moovCount = 0;
+  let moovIdx = -1;
+  let mdatCount = 0;
+  let moofCount = 0;
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    if (b.type === "ftyp") {
+      ftyp = b;
+      ftypCount++;
+    } else if (b.type === "moov") {
+      moov = b;
+      moovCount++;
+      moovIdx = i;
+    } else if (b.type === "mdat") {
+      mdatCount++;
+    } else if (b.type === "moof") {
+      moofCount++;
+    }
+  }
+  if (moofCount > 0 || ftypCount !== 1 || moovCount !== 1 || mdatCount === 0 || !ftyp || !moov || ftyp.start !== 0) {
+    throw new Error("retag: unsupported MP4 box layout (requires progressive ftyp + single moov + mdat)");
+  }
+  if (ftyp.header !== 8 || moov.header !== 8 || u32be(mp4Bytes, ftyp.start) === 0 || u32be(mp4Bytes, moov.start) === 0) {
+    throw new Error("retag: top-level ftyp/moov must use standard 32-bit headers");
+  }
+
+  const origMoov = mp4Bytes.slice(moov.start, moov.end);
+  const existingUdtaBox = findChild(origMoov, 8, origMoov.byteLength, "udta");
+  const existingUdtaRaw = existingUdtaBox ? origMoov.slice(existingUdtaBox.start, existingUdtaBox.end) : undefined;
+  const deletingCatalogId = (opts.deleteFields ?? []).some((d) => d.toLowerCase() === "catalogid");
+  const preservedCnId =
+    merge && tags.catalogId === undefined && !deletingCatalogId
+      ? readMP4CatalogIdAtom(origMoov) ?? undefined
+      : undefined;
+
+  const finalTags = merge
+    ? mergeTags(readMP4Tags(origMoov), tags, opts.deleteFields, opts.replaceCustomKeys)
+    : tags;
+  if (preservedCnId) {
+    // Preserve raw cnID atom bytes verbatim (including explicit 64-bit encodings) across partial updates.
+    finalTags.catalogId = undefined;
+  }
+  const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId);
+  const newMoov = replaceMoovUdta(origMoov, newUdta);
+
+  // Fast path 1: head-slot in-place rewrite (zero mdat shift, zero stco/co64 modification).
+  if (preferInPlace && moovIdx === 1) {
+    const allMdatAfter = boxes.every((b) => b.type !== "mdat" || b.start >= moov!.end);
+    if (allMdatAfter) {
+      let headSlotEnd = moov.end;
+      for (let i = moovIdx + 1; i < boxes.length; i++) {
+        const b = boxes[i]!;
+        if ((b.type === "free" || b.type === "skip") && u32be(mp4Bytes, b.start) !== 0) {
+          headSlotEnd = b.end;
+          continue;
+        }
+        break;
+      }
+      const slotSize = headSlotEnd - moov.start;
+      const rem = slotSize - newMoov.byteLength;
+      if (rem === 0 || (rem >= MIN_FREE_BOX_BYTES && rem <= MAX_UINT32)) {
+        const freePad = rem > 0 ? writeBox("free", new Uint8Array(rem - MIN_FREE_BOX_BYTES)) : null;
+        const data = concat(
+          mp4Bytes.subarray(0, moov.start),
+          newMoov,
+          ...(freePad ? [freePad] : []),
+          mp4Bytes.subarray(headSlotEnd),
+        );
+        return { data, mode: "in-place-head" };
+      }
+    }
+  }
+
+  // Fast path 2: canonical faststart remux (ftyp -> moov -> free -> keptBoxes).
+  const firstMdatIdx = boxes.findIndex((b) => b.type === "mdat");
+  const keptBoxes: Box[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    if (b.type === "ftyp" || b.type === "moov") continue;
+    if ((b.type === "free" || b.type === "skip") && (firstMdatIdx < 0 || i < firstMdatIdx)) continue;
+    keptBoxes.push(b);
+  }
+
+  const patchedMoov = remapMoovChunkOffsetsForFaststart(
+    newMoov,
+    BigInt(ftyp.size),
+    BigInt(freePaddingBytes),
+    keptBoxes,
+  );
+  const freeBox =
+    freePaddingBytes > 0 ? writeBox("free", new Uint8Array(freePaddingBytes - MIN_FREE_BOX_BYTES)) : null;
+  const outParts: Uint8Array[] = [
+    mp4Bytes.subarray(ftyp.start, ftyp.end),
+    patchedMoov,
+    ...(freeBox ? [freeBox] : []),
+    ...keptBoxes.map((b) => mp4Bytes.subarray(b.start, b.end)),
+  ];
+  return { data: concat(...outParts), mode: "stream-faststart" };
+}
+
+/**
+ * Updates only the embedded `©lyr` lyrics atom on an existing progressive M4A buffer,
+ * skipping rewrite if unchanged and preserving all other tags, `covr`, `swre`, raw `cnID`,
+ * and faststart layout (aligned with AMDL `rewriteLyrics`).
+ */
+export function rewriteMP4Lyrics(
+  mp4Bytes: Uint8Array,
+  lyrics: string,
+  opts: Omit<RetagMP4Options, "merge" | "deleteFields"> = {},
+): { data: Uint8Array; changed: boolean; mode?: RetagMP4Mode } {
+  const existing = readMP4Lyrics(mp4Bytes);
+  if (existing.ok && existing.lyrics === lyrics) {
+    return { data: mp4Bytes, changed: false };
+  }
+  const res = retagMP4(
+    mp4Bytes,
+    lyrics ? { lyrics } : {},
+    {
+      ...opts,
+      merge: true,
+      deleteFields: lyrics ? [] : ["lyrics"],
+    },
+  );
+  return { data: res.data, changed: true, mode: res.mode };
 }

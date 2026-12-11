@@ -16,9 +16,11 @@ import {
 } from "../hls/audio.js";
 import type { Manager } from "../manager.js";
 import {
+  inspectInitDefaults,
   parseTencEntries,
   readLoudness,
   transformInitSegment,
+  type InitDefaults,
   type Loudness,
   type TencInfo,
 } from "../mp4/index.js";
@@ -58,6 +60,8 @@ export interface ResolvedStream {
   loudness?: Loudness;
   /** Raw encrypted init segment bytes (before sinf stripping). */
   rawInit?: Uint8Array;
+  /** Pre-collapse init defaults (including original trex defaultSampleDescIndex). */
+  initDefaults?: InitDefaults;
   /** Parsed 1-based tenc protection entries from rawInit (used for pattern/subsample CBCS). */
   tencByDescIndex?: Map<number, TencInfo>;
   /** Clean plaintext fMP4 init segment (for FairPlay catalog/library streams). */
@@ -283,6 +287,7 @@ export class PlaybackResolver {
 
     // Fetch only the init segment (typically 1-4 KiB) upfront to extract ludt loudness and clean stsd.
     let rawInit: Uint8Array | undefined;
+    let initDefaults: InitDefaults | undefined;
     let tencByDescIndex: Map<number, TencInfo> | undefined;
     let cleanInit: Uint8Array | undefined;
     let loudness: Loudness | undefined;
@@ -310,6 +315,7 @@ export class PlaybackResolver {
         onTrace: req.onTrace,
       });
       rawInit = initResp.body;
+      initDefaults = inspectInitDefaults(rawInit);
       const tenc = parseTencEntries(rawInit);
       if (tenc.size > 0) tencByDescIndex = tenc;
       const lr = readLoudness(rawInit);
@@ -330,6 +336,7 @@ export class PlaybackResolver {
       durationSec: mediaPlaylist.duration,
       loudness,
       rawInit,
+      initDefaults,
       tencByDescIndex,
       cleanInit,
       mediaPlaylist,

@@ -55,10 +55,14 @@ export interface CatalogSong {
   id: string;
   name: string;
   artistName: string;
+  /** Structured per-track artist names from `relationships.artists.data` (AMDL multi-artist tags). */
+  artists?: string[];
   albumName: string;
   composerName?: string;
   genreNames: string[];
   releaseDate?: string;
+  /** Album-level release date (`relationships.albums[0].attributes.releaseDate`), preferred for `©day` in AMDL. */
+  albumRelease?: string;
   trackNumber?: number;
   discNumber?: number;
   trackCount?: number;
@@ -69,14 +73,18 @@ export interface CatalogSong {
   hasLyrics: boolean;
   appleDigitalMaster: boolean;
   artworkUrl?: string;
+  albumArtworkUrl?: string;
   artworkColors?: ArtworkColors;
   enhancedHls?: string;
   albumId?: string;
   albumArtist?: string;
+  /** Structured album artist names (empty for compilations so multi-artist lists don't leak onto "Various Artists"). */
+  albumArtists?: string[];
   artistId?: string;
   copyright?: string;
   recordLabel?: string;
   upc?: string;
+  isCompilation?: boolean;
   hiResLossless: boolean;
   audioTraits: string[];
   url?: string;
@@ -89,6 +97,7 @@ export interface CatalogCollection {
   type: AppleMusicUrlType;
   name: string;
   artist?: string;
+  artists?: string[];
   artworkUrl?: string;
   artworkColors?: ArtworkColors;
   artistId?: string;
@@ -96,6 +105,10 @@ export interface CatalogCollection {
   genreNames: string[];
   contentRating?: string;
   appleDigitalMaster: boolean;
+  copyright?: string;
+  recordLabel?: string;
+  upc?: string;
+  isCompilation?: boolean;
   url?: string;
   trackCount: number;
   audioTraits: string[];
@@ -232,6 +245,84 @@ function parseArtwork(v: unknown): { url?: string; colors?: ArtworkColors } {
   };
 }
 
+function extractArtistNames(data: unknown[]): string[] {
+  const names: string[] = [];
+  for (const item of data) {
+    const name = asStr(asObj(asObj(item)?.attributes)?.name).trim();
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+/** Derives per-disc track totals from an album's track list (aligned with AMDL `discTrackTotals`). */
+export function discTrackTotals(tracks: readonly CatalogSong[]): Map<number, number> {
+  const totals = new Map<number, number>();
+  const counts = new Map<number, number>();
+  for (const track of tracks) {
+    const disc = Math.max(1, track.discNumber ?? 1);
+    counts.set(disc, (counts.get(disc) ?? 0) + 1);
+    const tn = track.trackNumber ?? 0;
+    totals.set(disc, Math.max(totals.get(disc) ?? 0, tn));
+  }
+  for (const [disc, count] of counts) {
+    totals.set(disc, Math.max(totals.get(disc) ?? 0, count));
+  }
+  return totals;
+}
+
+/** Returns the highest disc number present in `tracks`, or `1` when none carries one. */
+export function maxDisc(tracks: readonly CatalogSong[]): number {
+  let highest = 1;
+  for (const track of tracks) {
+    if ((track.discNumber ?? 0) > highest) highest = track.discNumber!;
+  }
+  return highest;
+}
+
+/** Reports the track total of the disc holding `discNumber` (aligned with AMDL `DiscTrackCount`). */
+export function discTrackCount(tracks: readonly CatalogSong[], discNumber?: number): number {
+  const totals = discTrackTotals(tracks);
+  if (maxDisc(tracks) <= 1) {
+    return Math.max(totals.get(1) ?? 0, tracks.length);
+  }
+  const disc = Math.max(1, discNumber ?? 1);
+  return totals.get(disc) ?? tracks.length;
+}
+
+/**
+ * Enriches a song with album-level fields from its full album collection
+ * (aligned with AMDL `applemusic.EnrichWithAlbum`).
+ */
+export function enrichSongWithAlbum(song: CatalogSong, album: CatalogCollection): CatalogSong {
+  const enriched: CatalogSong = {
+    ...song,
+    albumId: song.albumId || album.id || undefined,
+    albumName: song.albumName || album.name,
+    albumArtworkUrl: album.artworkUrl || song.albumArtworkUrl,
+    albumArtist: album.artist || song.albumArtist,
+    albumArtists: album.isCompilation ? undefined : album.artists ?? song.albumArtists,
+    albumRelease: album.releaseDate || song.albumRelease,
+    copyright: album.copyright || song.copyright,
+    recordLabel: album.recordLabel || song.recordLabel,
+    upc: album.upc || song.upc,
+    isCompilation: album.isCompilation ?? song.isCompilation,
+  };
+  for (const track of album.tracks) {
+    if (track.id === song.id) {
+      if (track.trackCount && track.trackCount > 0) enriched.trackCount = track.trackCount;
+      if (track.discCount && track.discCount > 0) enriched.discCount = track.discCount;
+      break;
+    }
+  }
+  if (!enriched.trackCount && album.tracks.length > 0) {
+    enriched.trackCount = discTrackCount(album.tracks, enriched.discNumber);
+  }
+  if (!enriched.discCount && album.tracks.length > 0) {
+    enriched.discCount = maxDisc(album.tracks);
+  }
+  return enriched;
+}
+
 export function normalizeSong(raw: unknown): CatalogSong | null {
   const obj = asObj(raw);
   if (!obj) return null;
@@ -244,34 +335,47 @@ export function normalizeSong(raw: unknown): CatalogSong | null {
   const albumsData = Array.isArray(asObj(rels?.albums)?.data) ? (asObj(rels?.albums)?.data as unknown[]) : [];
   const firstAlbum = asObj(albumsData[0]);
   const firstAlbumAttrs = asObj(firstAlbum?.attributes);
+  const firstAlbumRels = asObj(firstAlbum?.relationships);
+  const firstAlbumArtistsData = Array.isArray(asObj(firstAlbumRels?.artists)?.data)
+    ? (asObj(firstAlbumRels?.artists)?.data as unknown[])
+    : [];
+  const isCompilation = firstAlbumAttrs?.isCompilation === true;
+  const albumArtists = !isCompilation ? extractArtistNames(firstAlbumArtistsData) : [];
+  const firstAlbumArt = parseArtwork(firstAlbumAttrs?.artwork);
   const artistsData = Array.isArray(asObj(rels?.artists)?.data) ? (asObj(rels?.artists)?.data as unknown[]) : [];
   const firstArtist = asObj(artistsData[0]);
+  const artists = extractArtistNames(artistsData);
 
   return {
     id,
     name: asStr(attrs.name),
     artistName: asStr(attrs.artistName),
+    artists: artists.length > 0 ? artists : undefined,
     albumName: asStr(attrs.albumName) || asStr(firstAlbumAttrs?.name),
     composerName: asStr(attrs.composerName) || undefined,
     genreNames: asStrArray(attrs.genreNames),
     releaseDate: asStr(attrs.releaseDate) || undefined,
+    albumRelease: asStr(firstAlbumAttrs?.releaseDate) || undefined,
     trackNumber: asNum(attrs.trackNumber),
     discNumber: asNum(attrs.discNumber),
     trackCount: asNum(firstAlbumAttrs?.trackCount),
     durationInMillis: asNum(attrs.durationInMillis),
     isrc: asStr(attrs.isrc) || undefined,
     contentRating: asStr(attrs.contentRating) || undefined,
-    hasLyrics: attrs.hasLyrics === true,
+    hasLyrics: attrs.hasLyrics === true || attrs.hasTimeSyncedLyrics === true,
     appleDigitalMaster: attrs.isAppleDigitalMaster === true,
     artworkUrl: art.url,
+    albumArtworkUrl: firstAlbumArt.url,
     artworkColors: art.colors,
     enhancedHls: asStr(asObj(attrs.extendedAssetUrls)?.enhancedHls) || undefined,
     albumId: asStr(firstAlbum?.id) || undefined,
     albumArtist: asStr(firstAlbumAttrs?.artistName) || undefined,
+    albumArtists: albumArtists.length > 0 ? albumArtists : undefined,
     artistId: asStr(firstArtist?.id) || undefined,
     copyright: asStr(firstAlbumAttrs?.copyright) || undefined,
     recordLabel: asStr(firstAlbumAttrs?.recordLabel) || undefined,
     upc: asStr(firstAlbumAttrs?.upc) || undefined,
+    isCompilation: firstAlbumAttrs ? isCompilation : undefined,
     hiResLossless: traits.includes("hi-res-lossless"),
     audioTraits: traits,
     url: asStr(attrs.url) || undefined,
@@ -624,6 +728,7 @@ export class AmpApiClient {
       query: {
         l: this.language,
         include: "tracks,artists",
+        "include[songs]": "artists",
         "extend[songs]": "extendedAssetUrls",
       },
       mediaUserToken: opts?.mediaUserToken,
@@ -634,21 +739,86 @@ export class AmpApiClient {
     if (!obj || !attrs) throw new CoreError("unavailable", "ampapi.getAlbum", `album ${id} not found`);
     const art = parseArtwork(attrs.artwork);
     const rels = asObj(obj.relationships);
-    const rawTracks = Array.isArray(asObj(rels?.tracks)?.data) ? (asObj(rels?.tracks)?.data as unknown[]) : [];
-    const tracks = rawTracks.map(normalizeSong).filter((s): s is CatalogSong => s !== null);
+    const tracksRel = asObj(rels?.tracks);
+    const rawTracks: unknown[] = Array.isArray(tracksRel?.data) ? [...(tracksRel.data as unknown[])] : [];
+    let nextPath = asStr(tracksRel?.next);
+    while (nextPath) {
+      const page = await this.requestJson<{ data?: unknown[]; next?: string }>({
+        pathOrUrl: nextPath,
+        mediaUserToken: opts?.mediaUserToken,
+        signal: opts?.signal,
+      });
+      if (Array.isArray(page.data)) rawTracks.push(...page.data);
+      nextPath = asStr(page.next);
+    }
+
+    const albumId = asStr(obj.id);
+    const albumName = asStr(attrs.name);
+    const albumArtist = asStr(attrs.artistName) || undefined;
+    const isCompilation = attrs.isCompilation === true;
+    const albumArtistsData = Array.isArray(asObj(rels?.artists)?.data) ? (asObj(rels?.artists)?.data as unknown[]) : [];
+    const albumArtists = !isCompilation ? extractArtistNames(albumArtistsData) : [];
+    const albumArtistId = asStr(asObj(albumArtistsData[0])?.id) || undefined;
+    const albumRelease = asStr(attrs.releaseDate) || undefined;
+    const copyright = asStr(attrs.copyright) || undefined;
+    const recordLabel = asStr(attrs.recordLabel) || undefined;
+    const upc = asStr(attrs.upc) || undefined;
+    const albumTrackCount = asNum(attrs.trackCount);
+
+    const tracks = rawTracks
+      .map(normalizeSong)
+      .filter((s): s is CatalogSong => s !== null)
+      .map((s) => ({
+        ...s,
+        albumId: albumId || s.albumId,
+        albumName: s.albumName || albumName,
+        albumArtist: albumArtist || s.albumArtist,
+        albumArtists: albumArtists.length > 0 ? albumArtists : undefined,
+        albumArtworkUrl: art.url || s.albumArtworkUrl,
+        albumRelease: albumRelease || s.albumRelease,
+        copyright: copyright || s.copyright,
+        recordLabel: recordLabel || s.recordLabel,
+        upc: upc || s.upc,
+        isCompilation,
+        trackCount: albumTrackCount ?? s.trackCount,
+      }));
+
+    // Propagate discCount & per-disc trackCount on multi-disc releases (matching AMDL buildAlbumCollection).
+    let highestDisc = 0;
+    for (const t of tracks) {
+      if ((t.discNumber ?? 0) > highestDisc) highestDisc = t.discNumber!;
+    }
+    if (highestDisc > 0) {
+      for (const t of tracks) t.discCount = highestDisc;
+    }
+    if (highestDisc > 1) {
+      const perDisc = discTrackTotals(tracks);
+      for (const t of tracks) {
+        const d = Math.max(1, t.discNumber ?? 1);
+        const total = perDisc.get(d);
+        if (total && total > 0) t.trackCount = total;
+      }
+    }
+
     return {
-      id: asStr(obj.id),
+      id: albumId,
       type: "album",
-      name: asStr(attrs.name),
-      artist: asStr(attrs.artistName) || undefined,
+      name: albumName,
+      artist: albumArtist,
+      artists: albumArtists.length > 0 ? albumArtists : undefined,
       artworkUrl: art.url,
       artworkColors: art.colors,
-      releaseDate: asStr(attrs.releaseDate) || undefined,
+      artistId: albumArtistId,
+      releaseDate: albumRelease,
       genreNames: asStrArray(attrs.genreNames),
       contentRating: asStr(attrs.contentRating) || undefined,
-      appleDigitalMaster: attrs.isAppleDigitalMaster === true,
+      appleDigitalMaster: attrs.isAppleDigitalMaster === true || attrs.isMasteredForItunes === true,
+      copyright,
+      recordLabel,
+      upc,
+      isCompilation,
       url: asStr(attrs.url) || undefined,
-      trackCount: asNum(attrs.trackCount) ?? tracks.length,
+      trackCount: albumTrackCount ?? tracks.length,
       audioTraits: asStrArray(attrs.audioTraits),
       isSingle: attrs.isSingle === true,
       tracks,
