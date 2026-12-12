@@ -3,9 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { decodeAlacPacketPrefix } from "../../src/mp4/alac-conceal.js";
 import {
   extractAlacParamsFromInit,
   inspectAlacPacket,
+  isAlacCleanTerminator,
   repairAlacSampleInPlace,
 } from "../../src/mp4/alacfix.js";
 import { findChild } from "../../src/mp4/box.js";
@@ -148,6 +150,26 @@ function writeTestWav(path: string, sampleRate: number, channels: number, bitDep
   writeFileSync(path, wav);
   return planes;
 }
+
+it("decodes Apple's coded 0xffff after a zero run without repairing the packet", () => {
+  // Raw packet from alacconvert (macosforge/alac c38887c5), not FFmpeg.
+  const packet = readFileSync(new URL("../fixtures/apple-rice-ffff.alac", import.meta.url));
+  const params = {
+    maxSamplesPerFrame: 4096, sampleSize: 16, channels: 2, sampleRate: 44100,
+    riceHistoryMult: 40, riceInitialHistory: 10, riceLimit: 14,
+  };
+  const left = Int32Array.from({ length: 4096 }, (_, i) => i);
+  const right = left.slice();
+  left[1] = 16384;
+  right[1] = -16384;
+
+  expect(isAlacCleanTerminator(inspectAlacPacket(packet, params))).toBe(true);
+  expect(repairAlacSampleInPlace(packet, params)).toBe(false);
+  const prefix = decodeAlacPacketPrefix(packet, params, 32);
+  expect(prefix?.left).toEqual(left.subarray(0, 32));
+  expect(prefix?.right).toEqual(right.subarray(0, 32));
+  expect(new PureTsAlacDecoder(params).decodeToInt32(packet).channels).toEqual([left, right]);
+});
 
 describe.skipIf(!hasFfmpeg())("PureTsAlacDecoder bit-exact parity against real ffmpeg ALAC", () => {
   const cases: Array<{ name: string; sampleRate: number; channels: number; bitDepth: 16 | 24; frames: number }> = [

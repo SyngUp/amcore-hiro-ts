@@ -2,6 +2,7 @@
 // residual covariance (stereo) and two-sided/causal ridge AR(24) fallback (mono).
 // Aligned with Hiro (hiro/alac_repair.py, acf7572) and amcore-hiro-go/mp4/alac_conceal.go.
 
+import { alacRiceHistory } from "./alac-rice.js";
 import {
   alacNeedsRepair,
   createEmptyAlacRepairReport,
@@ -125,19 +126,15 @@ function decodeRicePrefix(
   for (let i = 0; i < totalSamples; i++) {
     let k = alacLog2((history >>> 9) + 3);
     if (k > limit) k = limit;
-    let x = decodeScalarExact(r, k, bps);
-    x = (x + signModifier) >>> 0;
+    const coded = decodeScalarExact(r, k, bps);
+    history = alacRiceHistory(history, coded, signModifier, riceMult);
+    const x = (coded + signModifier) >>> 0;
     signModifier = 0;
 
     if (i < keepSamples) {
       out[i] = (x & 1) !== 0 ? -((x + 1) >>> 1) : x >>> 1;
     }
 
-    if (x > 0xffff) {
-      history = 0xffff;
-    } else {
-      history = (history + x * riceMult - ((history * riceMult) >>> 9)) >>> 0;
-    }
     if (history < 128 && i + 1 < totalSamples) {
       const hLog = history !== 0 ? alacLog2(history) : 0;
       let k2 = 7 - hLog + ((history + 16) >>> 6);

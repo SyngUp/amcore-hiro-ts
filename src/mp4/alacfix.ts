@@ -2,6 +2,7 @@
 // (ported from amcore-hiro-go/mp4/alacfix.go).
 
 import { u32be } from "../util/bytes.js";
+import { alacRiceHistory } from "./alac-rice.js";
 import { findChild, sampleEntryChildStart } from "./box.js";
 
 export interface AlacParams {
@@ -208,14 +209,9 @@ function skipAlacRice(r: BitReader, samples: number, bps: number, mult: number, 
   for (let i = 0; i < samples; i++) {
     let k = alacLog2((history >>> 9) + 3);
     if (k > limit) k = limit;
-    let x = decodeAlacScalar(r, k, bps);
-    x += signModifier;
+    const coded = decodeAlacScalar(r, k, bps);
+    history = alacRiceHistory(history, coded, signModifier, mult);
     signModifier = 0;
-    if (x > 0xffff) {
-      history = 0xffff;
-    } else {
-      history = (history + x * mult - ((history * mult) >>> 9)) >>> 0;
-    }
     if (history < 128 && i + 1 < samples) {
       let k2 = 7 - alacLog2(history) + ((history + 16) >>> 6);
       if (k2 > limit) k2 = limit;
