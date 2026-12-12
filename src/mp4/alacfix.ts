@@ -2,7 +2,6 @@
 // (ported from amcore-hiro-go/mp4/alacfix.go).
 
 import { u32be } from "../util/bytes.js";
-import { alacRiceHistory } from "./alac-rice.js";
 import { findChild, sampleEntryChildStart } from "./box.js";
 
 export interface AlacParams {
@@ -129,7 +128,8 @@ export function extractAlacParamsFromInit(init: Uint8Array): AlacParams | null {
 }
 
 class BitReader {
-  private readonly buf: Uint8Array;
+  readonly buf: Uint8Array;
+  legacyRice: boolean | undefined;
   pos = 0;
 
   constructor(buf: Uint8Array) {
@@ -202,6 +202,30 @@ function decodeAlacScalar(r: BitReader, k: number, bps: number): number {
   return (((x << k) - x) + (full - 1)) >>> 0;
 }
 
+// Only this boundary distinguishes Apple's ag_dec.c from older FFmpeg.
+// Decide once for the whole packet, even if only a prefix is requested.
+// Forced scans already have a mode and cannot re-enter detection.
+export function alacRiceHistory(
+  r: { readonly buf: Uint8Array; legacyRice: boolean | undefined },
+  params: AlacParams, history: number, coded: number, modifier: number, mult: number,
+): number {
+  if (coded > 0xffff) return 0xffff;
+  if (coded === 0xffff && modifier !== 0) {
+    r.legacyRice ??= !ricePacketCloses(r.buf, params, false) && ricePacketCloses(r.buf, params, true);
+    if (r.legacyRice) return 0xffff;
+  }
+  return (history + (coded + modifier) * mult - ((history * mult) >>> 9)) >>> 0;
+}
+
+function ricePacketCloses(packet: Uint8Array, params: AlacParams, legacy: boolean): boolean {
+  const { bodyEndBit } = findAlacBodyEnd(packet, params, legacy);
+  const remaining = packet.length * 8 - bodyEndBit;
+  if (bodyEndBit < 0 || remaining < 3 || remaining > 10) return false;
+  const r = new BitReader(packet);
+  r.pos = bodyEndBit;
+  return r.read(3) === 7 && r.read(remaining - 3) === 0;
+}
+
 function skipAlacRice(r: BitReader, samples: number, bps: number, mult: number, params: AlacParams): void {
   let history = params.riceInitialHistory;
   let signModifier = 0;
@@ -210,14 +234,17 @@ function skipAlacRice(r: BitReader, samples: number, bps: number, mult: number, 
     let k = alacLog2((history >>> 9) + 3);
     if (k > limit) k = limit;
     const coded = decodeAlacScalar(r, k, bps);
-    history = alacRiceHistory(history, coded, signModifier, mult);
+    history = alacRiceHistory(r, params, history, coded, signModifier, mult);
     signModifier = 0;
     if (history < 128 && i + 1 < samples) {
       let k2 = 7 - alacLog2(history) + ((history + 16) >>> 6);
       if (k2 > limit) k2 = limit;
       let blockSize = decodeAlacScalar(r, k2, 16);
       if (blockSize > 0) {
-        if (blockSize >= samples - i) blockSize = samples - i - 1;
+        if (blockSize >= samples - i) {
+          if (r.legacyRice) throw new Error("alac: invalid legacy zero run");
+          blockSize = samples - i - 1;
+        }
         i += blockSize;
       }
       if (blockSize <= 0xffff) signModifier = 1;
@@ -226,15 +253,16 @@ function skipAlacRice(r: BitReader, samples: number, bps: number, mult: number, 
   }
 }
 
-function findAlacBodyEnd(packet: Uint8Array, params: AlacParams): { bodyEndBit: number; isEscape: boolean } {
+function findAlacBodyEnd(packet: Uint8Array, params: AlacParams, legacy?: boolean): { bodyEndBit: number; isEscape: boolean } {
   const r = new BitReader(packet);
+  r.legacyRice = legacy;
   let channelsUsed = 0;
   let lastEnd = -1;
   let isEscape = false;
   try {
     while (r.left >= 3) {
       const elem = r.read(3);
-      if (elem === 7) return { bodyEndBit: r.pos - 3, isEscape };
+      if (elem === 7) return { bodyEndBit: legacy === undefined ? r.pos - 3 : -1, isEscape };
       if (elem > 1 && elem !== 3) return { bodyEndBit: -1, isEscape: false };
       const channels = elem === 1 ? 2 : 1;
       r.skip(16);
@@ -271,6 +299,7 @@ function findAlacBodyEnd(packet: Uint8Array, params: AlacParams): { bodyEndBit: 
       }
       lastEnd = r.pos;
       channelsUsed += channels;
+      if (legacy !== undefined && channelsUsed > params.channels) return { bodyEndBit: -1, isEscape: false };
       if (channelsUsed >= params.channels) return { bodyEndBit: lastEnd, isEscape };
     }
   } catch {

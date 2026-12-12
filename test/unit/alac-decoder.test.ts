@@ -151,19 +151,25 @@ function writeTestWav(path: string, sampleRate: number, channels: number, bitDep
   return planes;
 }
 
-it("decodes Apple's coded 0xffff after a zero run without repairing the packet", () => {
-  // Raw packet from alacconvert (macosforge/alac c38887c5), not FFmpeg.
-  const packet = readFileSync(new URL("../fixtures/apple-rice-ffff.alac", import.meta.url));
+it.each(["apple", "ffmpeg"])("decodes %s coded 0xffff after a zero run without repair", (encoder) => {
+  // Raw packets from Apple's alacconvert (c38887c5) and FFmpeg 9.0.2.
+  const packet = readFileSync(new URL(`../fixtures/${encoder}-rice-ffff.alac`, import.meta.url));
   const params = {
     maxSamplesPerFrame: 4096, sampleSize: 16, channels: 2, sampleRate: 44100,
     riceHistoryMult: 40, riceInitialHistory: 10, riceLimit: 14,
   };
-  const left = Int32Array.from({ length: 4096 }, (_, i) => i);
+  const left = Int32Array.from({ length: 4096 }, (_, i) => encoder === "apple" ? i : (i % 2) * 100);
   const right = left.slice();
   left[1] = 16384;
   right[1] = -16384;
 
   expect(isAlacCleanTerminator(inspectAlacPacket(packet, params))).toBe(true);
+  expect(isAlacCleanTerminator(inspectAlacPacket(packet.subarray(0, -1), params))).toBe(false);
+  if (encoder === "ffmpeg") {
+    const dirty = Uint8Array.from(packet);
+    dirty[dirty.length - 1] = dirty[dirty.length - 1]! | 1;
+    expect(isAlacCleanTerminator(inspectAlacPacket(dirty, params))).toBe(false);
+  }
   expect(repairAlacSampleInPlace(packet, params)).toBe(false);
   const prefix = decodeAlacPacketPrefix(packet, params, 32);
   expect(prefix?.left).toEqual(left.subarray(0, 32));

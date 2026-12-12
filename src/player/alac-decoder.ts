@@ -3,8 +3,7 @@
 // adaptive Golomb-Rice entropy decoding with zero-run blocks, dynamic LPC orders 0..31,
 // extraBits (24-bit high-res), and stereo mid-side decorrelation.
 
-import { alacRiceHistory } from "../mp4/alac-rice.js";
-import { parseAlacCookie, type AlacParams } from "../mp4/alacfix.js";
+import { alacRiceHistory, parseAlacCookie, type AlacParams } from "../mp4/alacfix.js";
 
 export interface DecodedAlacInt32 {
   /** Planar signed 32-bit PCM samples, exact in [-2^(sampleSize-1), 2^(sampleSize-1)-1]. */
@@ -23,7 +22,8 @@ export interface DecodedAlacFloat32 {
 }
 
 class AlacBitReader {
-  private readonly buf: Uint8Array;
+  readonly buf: Uint8Array;
+  legacyRice: boolean | undefined;
   pos = 0;
 
   constructor(buf: Uint8Array) {
@@ -118,7 +118,7 @@ function riceDecompress(
     if (k > kModifier) k = kModifier;
 
     const coded = decodeScalar(r, k, bps);
-    history = alacRiceHistory(history, coded, signModifier, historyMult);
+    history = alacRiceHistory(r, params, history, coded, signModifier, historyMult);
     const x = (coded + signModifier) >>> 0;
     signModifier = 0;
 

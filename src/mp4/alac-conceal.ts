@@ -2,9 +2,9 @@
 // residual covariance (stereo) and two-sided/causal ridge AR(24) fallback (mono).
 // Aligned with Hiro (hiro/alac_repair.py, acf7572) and amcore-hiro-go/mp4/alac_conceal.go.
 
-import { alacRiceHistory } from "./alac-rice.js";
 import {
   alacNeedsRepair,
+  alacRiceHistory,
   createEmptyAlacRepairReport,
   inspectAlacPacket,
   isAlacDamagedEscape,
@@ -33,6 +33,7 @@ function clampInt(v: number, lo: number, hi: number): number {
 }
 
 class ExactBitReader {
+  legacyRice: boolean | undefined;
   readonly buf: Uint8Array;
   readonly totalBits: number;
   pos = 0;
@@ -127,7 +128,7 @@ function decodeRicePrefix(
     let k = alacLog2((history >>> 9) + 3);
     if (k > limit) k = limit;
     const coded = decodeScalarExact(r, k, bps);
-    history = alacRiceHistory(history, coded, signModifier, riceMult);
+    history = alacRiceHistory(r, params, history, coded, signModifier, riceMult);
     const x = (coded + signModifier) >>> 0;
     signModifier = 0;
 
