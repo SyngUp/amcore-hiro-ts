@@ -419,6 +419,24 @@ describe("AMDL M4A tagging & catalog metadata parity", () => {
 });
 
 describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, edit lists & re-tagging parity", () => {
+  it("replaces indexed FFmpeg mdta values without dropping other keys or duplicating titles", () => {
+    const path = join(tmpDir, "indexed.m4a");
+    execFileSync("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1", "-c:a", "alac",
+      "-movflags", "use_metadata_tags", "-metadata", "title=Original",
+      "-metadata", "artist=Artist", "-metadata", "special=custom", path,
+    ]);
+    for (const title of ["Changed", "Updated"]) {
+      const result = retagMP4(new Uint8Array(readFileSync(path)), { title });
+      writeFileSync(path, result.data);
+      const info = JSON.parse(execFileSync("ffprobe", [
+        "-v", "error", "-show_entries", "format_tags=title,artist,special", "-of", "json", path,
+      ], { encoding: "utf8" }));
+      expect(info.format.tags).toEqual({ title, artist: "Artist", special: "custom" });
+      expect(readMP4Tags(result.data).title).toBe(title);
+    }
+  });
+
   it("writes canonical 16 KiB faststart free padding, preserves swre & trak/udta/ludt, normalizes headers, and passes ffmpeg/ffprobe", () => {
     const { init, fragments } = makeFragmentedAudio("alac", 44100);
     const cleanInit = transformInitSegment(init, 1.2);

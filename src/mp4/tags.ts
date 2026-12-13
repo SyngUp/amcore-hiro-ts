@@ -400,7 +400,7 @@ export function buildUdtaMetaBox(
   rawPreservedCnIdAtom?: Uint8Array,
   preservedUnknownAtoms?: readonly Uint8Array[],
 ): Uint8Array {
-  const unknown = preservedUnknownAtoms ?? (existingUdta && readUnknownIlstAtoms(existingUdta));
+  const unknown = preservedUnknownAtoms ?? (existingUdta && readUnknownIlstAtoms(existingUdta, tags));
   const ilst = buildIlstBox(tags, rawPreservedCnIdAtom, unknown);
   return compactUdta(existingUdta, ilst);
 }
@@ -682,12 +682,49 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
   }
 }
 
+// FFmpeg use_metadata_tags stores items by one-based index, not fourCC.
+// Drop only the values superseded by this edit. Never renumber the keys table.
+function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string>): Set<number> {
+  const indices = new Set<number>();
+  const root = readBox(udta, 0);
+  const meta = findChild(udta, root.dataStart, root.end, "meta");
+  if (!meta) return indices;
+  const start = metaChildStart(udta, meta);
+  const handler = findChild(udta, start, meta.end, "hdlr");
+  if (!handler || handler.dataStart + 12 > handler.end ||
+      fromUtf8(udta.subarray(handler.dataStart + 8, handler.dataStart + 12)) !== "mdta") return indices;
+  const keys = findChild(udta, start, meta.end, "keys");
+  if (!keys) return indices;
+  const fields = new Map<string, (keyof MP4TrackTags)[]>([
+    ["title", ["title"]], ["artist", ["artist"]], ["album", ["album"]], ["album_artist", ["albumArtist"]],
+    ["composer", ["composer"]], ["genre", ["genre", "genreId3"]], ["lyrics", ["lyrics"]],
+    ["date", ["date", "year"]], ["track", ["trackNumber", "trackTotal"]], ["disc", ["discNumber", "discTotal"]],
+    ["comment", ["comment"]], ["description", ["description"]], ["copyright", ["copyright"]], ["publisher", ["publisher"]],
+  ]);
+  let off = keys.dataStart + 8;
+  if (off > keys.end) throw new Error("mp4: truncated keys table");
+  const count = u32be(udta, off - 4);
+  for (let i = 1; i <= count; i++) {
+    if (off + 8 > keys.end) throw new Error("mp4: truncated key entry");
+    const size = u32be(udta, off);
+    if (size < 8 || off + size > keys.end) throw new Error("mp4: invalid key size");
+    if (fromUtf8(udta.subarray(off + 4, off + 8)) === "mdta") {
+      const name = fromUtf8(udta.subarray(off + 8, off + size)).toLowerCase();
+      if (fields.get(name)?.some((field) => tags[field] || deleted.has(field.toLowerCase()))) indices.add(i);
+    }
+    off += size;
+  }
+  return indices;
+}
+
 /** Collects unknown `ilst` child atoms (e.g. `©too`, non-iTunes `----`) to preserve verbatim on merge. */
-function readUnknownIlstAtoms(udta: Uint8Array): Uint8Array[] {
+function readUnknownIlstAtoms(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string> = new Set()): Uint8Array[] {
   const unknown: Uint8Array[] = [];
   const ilst = locateIlstInMoov(udta, 0, udta.length);
   if (!ilst) return unknown;
+  const replaced = replacedMDTAIndices(udta, tags, deleted);
   eachBox(udta, ilst.dataStart, ilst.end, (atom) => {
+    if (replaced.has(u32be(udta, atom.start + 4))) return;
     const fourCC = readFourCCLatin1(udta, atom.start + 4);
     if (!KNOWN_ILST_FOURCCS.has(fourCC)) {
       unknown.push(udta.subarray(atom.start, atom.end));
@@ -1138,8 +1175,6 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     merge && tags.catalogId === undefined && !deletingCatalogId
       ? readMP4CatalogIdAtom(origMoov) ?? undefined
       : undefined;
-  const preservedUnknownAtoms = merge && !deleteSet.has("alltags") ? undefined : [];
-
   const finalTags = merge
     ? mergeTags(readMP4Tags(origMoov), tags, opts.deleteFields, opts.replaceCustomKeys)
     : tags;
@@ -1147,6 +1182,9 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     // Preserve raw cnID atom bytes verbatim (including explicit 64-bit encodings) across partial updates.
     finalTags.catalogId = undefined;
   }
+  const preservedUnknownAtoms = merge && !deleteSet.has("alltags") && existingUdtaRaw
+    ? readUnknownIlstAtoms(existingUdtaRaw, finalTags, deleteSet)
+    : [];
   const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId, preservedUnknownAtoms);
   const newMoov = replaceMoovUdta(origMoov, newUdta);
 
