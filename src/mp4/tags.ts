@@ -4,6 +4,7 @@
 
 import { concat, fromUtf8, putU16be, putU32be, putU64be, u16be, u32be, u64be, utf8 } from "../util/bytes.js";
 import { eachBox, findChild, readBox, writeBox, type Box } from "./box.js";
+import { compactUdta, metaChildStart, paddedMoovParts } from "./metadata.js";
 
 export type ItunesAdvisory = 0 | 1 | 2; // 0=none, 1=explicit, 2=clean
 export type MP4IntegerId = number | bigint;
@@ -399,31 +400,9 @@ export function buildUdtaMetaBox(
   rawPreservedCnIdAtom?: Uint8Array,
   preservedUnknownAtoms?: readonly Uint8Array[],
 ): Uint8Array {
-  const hdlrPayload = new Uint8Array(25);
-  hdlrPayload.set(utf8("mdir"), 8);
-  hdlrPayload.set(utf8("appl"), 12);
-  const hdlr = boxStr("hdlr", hdlrPayload);
-  const ilst = buildIlstBox(tags, rawPreservedCnIdAtom, preservedUnknownAtoms);
-  const metaPayload = concat(new Uint8Array(4), hdlr, ilst);
-  const meta = boxStr("meta", metaPayload);
-
-  const udtaChildren: Uint8Array[] = [];
-  if (existingUdta && existingUdta.byteLength >= 8) {
-    try {
-      const u = readBox(existingUdta, 0, existingUdta.byteLength);
-      if (u.type === "udta") {
-        eachBox(existingUdta, u.dataStart, u.end, (child) => {
-          if (child.type !== "meta") {
-            udtaChildren.push(existingUdta.slice(child.start, child.end));
-          }
-        });
-      }
-    } catch {
-      // Ignore malformed existing udta and fall back to fresh meta-only udta.
-    }
-  }
-  udtaChildren.push(meta);
-  return boxStr("udta", concat(...udtaChildren));
+  const extras = !preservedUnknownAtoms && existingUdta ? collectIlstExtras(existingUdta, tags) : undefined;
+  const ilst = buildIlstBox(extras?.tags ?? tags, rawPreservedCnIdAtom, preservedUnknownAtoms ?? extras?.unknown);
+  return compactUdta(existingUdta, ilst);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +414,7 @@ function locateIlstInMoov(buf: Uint8Array, moovStart: number, moovEnd: number): 
   if (!udta) return null;
   const meta = findChild(buf, udta.dataStart, udta.end, "meta");
   if (!meta || meta.dataStart + 4 > meta.end) return null;
-  return findChild(buf, meta.dataStart + 4, meta.end, "ilst");
+  return findChild(buf, metaChildStart(buf, meta), meta.end, "ilst");
 }
 
 function readDataSubAtom(buf: Uint8Array, parent: Box): { typeIndicator: number; value: Uint8Array } | null {
@@ -534,6 +513,8 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
       continue;
     }
 
+    // Opaque vendor items need not contain a nested data box.
+    if (!KNOWN_ILST_FOURCCS.has(fourCC)) continue;
     const d = readDataSubAtom(mp4OrMoov, atom);
     if (!d) continue;
     const { value } = d;
@@ -681,7 +662,7 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
     const meta = findChild(mp4Bytes, udta.dataStart, udta.end, "meta");
     if (!meta) return { lyrics: "", ok: true };
     if (meta.dataStart + 4 > meta.end) return { lyrics: "", ok: false };
-    const ilst = findChild(mp4Bytes, meta.dataStart + 4, meta.end, "ilst");
+    const ilst = findChild(mp4Bytes, metaChildStart(mp4Bytes, meta), meta.end, "ilst");
     if (!ilst) return { lyrics: "", ok: true };
 
     for (let off = ilst.dataStart; off < ilst.end; ) {
@@ -701,38 +682,77 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
   }
 }
 
-/** Collects unknown `ilst` child atoms (e.g. `©too`, non-iTunes `----`) to preserve verbatim on merge. */
-function readUnknownIlstAtoms(mp4OrMoov: Uint8Array): Uint8Array[] {
-  const unknown: Uint8Array[] = [];
-  try {
-    const moov = findChild(mp4OrMoov, 0, mp4OrMoov.byteLength, "moov");
-    if (!moov) return unknown;
-    const ilst = locateIlstInMoov(mp4OrMoov, moov.dataStart, moov.end);
-    if (!ilst) return unknown;
-    for (let off = ilst.dataStart; off < ilst.end; ) {
-      const atom = readBox(mp4OrMoov, off, ilst.end);
-      const fourCC = readFourCCLatin1(mp4OrMoov, atom.start + 4);
-      off = atom.end;
-      if (!KNOWN_ILST_FOURCCS.has(fourCC)) {
-        unknown.push(mp4OrMoov.slice(atom.start, atom.end));
-        continue;
-      }
-      if (fourCC === "----") {
-        let mean = "";
-        eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
-          if (child.type === "mean" && child.dataStart + 4 <= child.end) {
-            mean = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end));
-          }
-        });
-        if (mean && mean !== "com.apple.iTunes") {
-          unknown.push(mp4OrMoov.slice(atom.start, atom.end));
-        }
-      }
+// FFmpeg use_metadata_tags stores items by one-based index, not fourCC.
+// Drop only the values superseded by this edit. Never renumber the keys table.
+function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string>): Map<number, string> {
+  const indices = new Map<number, string>();
+  const root = readBox(udta, 0);
+  const meta = findChild(udta, root.dataStart, root.end, "meta");
+  if (!meta) return indices;
+  const start = metaChildStart(udta, meta);
+  const handler = findChild(udta, start, meta.end, "hdlr");
+  if (!handler || handler.dataStart + 12 > handler.end ||
+      fromUtf8(udta.subarray(handler.dataStart + 8, handler.dataStart + 12)) !== "mdta") return indices;
+  const keys = findChild(udta, start, meta.end, "keys");
+  if (!keys) return indices;
+  const fields = new Map<string, (keyof MP4TrackTags)[]>([
+    ["title", ["title"]], ["artist", ["artist"]], ["album", ["album"]], ["album_artist", ["albumArtist"]],
+    ["composer", ["composer"]], ["genre", ["genre", "genreId3"]], ["lyrics", ["lyrics"]],
+    ["date", ["date", "year"]], ["track", ["trackNumber", "trackTotal"]], ["disc", ["discNumber", "discTotal"]],
+    ["comment", ["comment"]], ["description", ["description"]], ["copyright", ["copyright"]], ["publisher", ["publisher"]],
+  ]);
+  let off = keys.dataStart + 8;
+  if (off > keys.end) throw new Error("mp4: truncated keys table");
+  const count = u32be(udta, off - 4);
+  for (let i = 1; i <= count; i++) {
+    if (off + 8 > keys.end) throw new Error("mp4: truncated key entry");
+    const size = u32be(udta, off);
+    if (size < 8 || off + size > keys.end) throw new Error("mp4: invalid key size");
+    if (fromUtf8(udta.subarray(off + 4, off + 8)) === "mdta") {
+      const name = fromUtf8(udta.subarray(off + 8, off + size)).toLowerCase();
+      if (fields.get(name)?.some((field) => tags[field] || deleted.has(field.toLowerCase()))) indices.set(i, name);
     }
-  } catch {
-    // Ignore malformed ilst
+    off += size;
   }
-  return unknown;
+  return indices;
+}
+
+/** Collects unknown `ilst` child atoms (e.g. `©too`, non-iTunes `----`) to preserve verbatim on merge. */
+function collectIlstExtras(udta: Uint8Array, input: MP4TrackTags, deleted: ReadonlySet<string> = new Set()) {
+  const tags = { ...input };
+  const unknown: Uint8Array[] = [];
+  const ilst = locateIlstInMoov(udta, 0, udta.length);
+  if (!ilst) return { tags, unknown };
+  const replaced = replacedMDTAIndices(udta, tags, deleted);
+  eachBox(udta, ilst.dataStart, ilst.end, (atom) => {
+    const key = replaced.get(u32be(udta, atom.start + 4));
+    if (key) {
+      // FFmpeg stores both components in a single UTF-8 value. Carry over
+      // the untouched half when converting a partial edit to trkn/disk.
+      if (key === "track" || key === "disc") {
+        const data = findChild(udta, atom.dataStart, atom.end, "data");
+        if (!data || data.dataStart + 8 > data.end) return;
+        const pair = /^(\d+)(?:\/(\d+))?$/.exec(fromUtf8(udta.subarray(data.dataStart + 8, data.end)).trim());
+        if (!pair) return;
+        if (!deleted.has(`${key}number`)) tags[`${key}Number`] ??= Number(pair[1]);
+        if (!deleted.has(`${key}total`)) tags[`${key}Total`] ??= Number(pair[2] ?? 0);
+      }
+      return;
+    }
+    const fourCC = readFourCCLatin1(udta, atom.start + 4);
+    if (!KNOWN_ILST_FOURCCS.has(fourCC)) {
+      unknown.push(udta.subarray(atom.start, atom.end));
+    } else if (fourCC === "----") {
+      let mean = "";
+      eachBox(udta, atom.dataStart, atom.end, (child) => {
+        if (child.type === "mean" && child.dataStart + 4 <= child.end) {
+          mean = fromUtf8(udta.subarray(child.dataStart + 4, child.end));
+        }
+      });
+      if (mean && mean !== "com.apple.iTunes") unknown.push(udta.subarray(atom.start, atom.end));
+    }
+  });
+  return { tags, unknown };
 }
 
 /** Returns the raw `moov.udta.meta.ilst.cnID` atom bytes (matching AMDL `readMP4CatalogIDAtom`). */
@@ -780,7 +800,7 @@ export interface RetagMP4Options {
   replaceCustomKeys?: readonly string[];
   /** Explicit tag fields to clear before merging (e.g. `"lyrics"`, `"allpictures"`, `"allcustom"`, `"custom:KEY"`). */
   deleteFields?: readonly string[];
-  /** Free padding box size after `moov` when rebuilding in faststart mode. Default 16 KiB. */
+  /** Free box size after `ilst` when rebuilding in faststart mode. Default 16 KiB. */
   freePaddingBytes?: number;
   /** Reuse existing `[moov][free...]` head slot in-place when it fits without shifting `mdat`. Default true. */
   preferInPlace?: boolean;
@@ -971,8 +991,8 @@ function replaceMoovUdta(origMoov: Uint8Array, newUdta: Uint8Array): Uint8Array 
     if (child.type === "udta" && !replaced) {
       children.push(newUdta);
       replaced = true;
-    } else if (child.type !== "udta") {
-      children.push(origMoov.slice(child.start, child.end));
+    } else {
+      children.push(origMoov.subarray(child.start, child.end));
     }
   });
   if (!replaced) children.push(newUdta);
@@ -1112,8 +1132,8 @@ function remapMoovChunkOffsetsForFaststart(
  * Re-tags an existing progressive M4A/MP4 buffer with AMDL's canonical faststart layout:
  * - Fast path 1 (`in-place-head`): when input already has `ftyp -> moov -> [free/skip...] -> mdat`
  *   and the updated `moov` fits in `oldMoov + adjacentFree` with `rem === 0` or `rem >= 8`,
- *   replaces `[moov][free]` in-place without shifting `mdat` or rewriting `stco`/`co64`.
- * - Fast path 2 (`stream-faststart`): rebuilds `ftyp -> moov(remapped stco/co64) -> free(16 KiB) -> keptBoxes`,
+ *   puts the remainder immediately after `ilst` without shifting `mdat` or rewriting `stco`/`co64`.
+ * - Fast path 2 (`stream-faststart`): rebuilds `ftyp -> moov(remapped stco/co64, padded meta) -> keptBoxes`,
  *   preserving trailing boxes, `moov/udta` non-`meta` boxes (e.g. `swre`), raw `cnID`, and
  *   automatically upgrading/downgrading `stco <-> co64` to fixed-point convergence.
  */
@@ -1160,17 +1180,17 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     throw new Error("retag: top-level ftyp/moov must use standard 32-bit headers");
   }
 
-  const origMoov = mp4Bytes.slice(moov.start, moov.end);
+  const origMoov = mp4Bytes.subarray(moov.start, moov.end);
   const existingUdtaBox = findChild(origMoov, 8, origMoov.byteLength, "udta");
-  const existingUdtaRaw = existingUdtaBox ? origMoov.slice(existingUdtaBox.start, existingUdtaBox.end) : undefined;
+  const existingUdtaRaw = existingUdtaBox ? origMoov.subarray(existingUdtaBox.start, existingUdtaBox.end) : undefined;
   const deleteSet = new Set((opts.deleteFields ?? []).map((d) => d.toLowerCase()));
+  if (deleteSet.has("disknumber")) deleteSet.add("discnumber");
+  if (deleteSet.has("disktotal")) deleteSet.add("disctotal");
   const deletingCatalogId = deleteSet.has("catalogid") || deleteSet.has("alltags");
   const preservedCnId =
     merge && tags.catalogId === undefined && !deletingCatalogId
       ? readMP4CatalogIdAtom(origMoov) ?? undefined
       : undefined;
-  const preservedUnknownAtoms = merge && !deleteSet.has("alltags") ? readUnknownIlstAtoms(origMoov) : undefined;
-
   const finalTags = merge
     ? mergeTags(readMP4Tags(origMoov), tags, opts.deleteFields, opts.replaceCustomKeys)
     : tags;
@@ -1178,7 +1198,10 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     // Preserve raw cnID atom bytes verbatim (including explicit 64-bit encodings) across partial updates.
     finalTags.catalogId = undefined;
   }
-  const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId, preservedUnknownAtoms);
+  const extras = merge && !deleteSet.has("alltags") && existingUdtaRaw
+    ? collectIlstExtras(existingUdtaRaw, finalTags, deleteSet)
+    : undefined;
+  const newUdta = buildUdtaMetaBox(extras?.tags ?? finalTags, existingUdtaRaw, preservedCnId, extras?.unknown ?? []);
   const newMoov = replaceMoovUdta(origMoov, newUdta);
 
   // Fast path 1: head-slot in-place rewrite (zero mdat shift, zero stco/co64 modification).
@@ -1196,12 +1219,10 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
       }
       const slotSize = headSlotEnd - moov.start;
       const rem = slotSize - newMoov.byteLength;
-      if (rem === 0 || (rem >= MIN_FREE_BOX_BYTES && rem <= MAX_UINT32)) {
-        const freePad = rem > 0 ? writeBox("free", new Uint8Array(rem - MIN_FREE_BOX_BYTES)) : null;
+      if (rem === 0 || (rem >= MIN_FREE_BOX_BYTES && slotSize <= MAX_UINT32)) {
         const data = concat(
           mp4Bytes.subarray(0, moov.start),
-          newMoov,
-          ...(freePad ? [freePad] : []),
+          ...paddedMoovParts(newMoov, rem),
           mp4Bytes.subarray(headSlotEnd),
         );
         return { data, mode: "in-place-head" };
@@ -1209,7 +1230,7 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     }
   }
 
-  // Fast path 2: canonical faststart remux (ftyp -> moov -> free -> keptBoxes).
+  // Count padding once in the remap, then insert it after offset widths converge.
   const firstMdatIdx = boxes.findIndex((b) => b.type === "mdat");
   const keptBoxes: Box[] = [];
   for (let i = 0; i < boxes.length; i++) {
@@ -1225,12 +1246,9 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     BigInt(freePaddingBytes),
     keptBoxes,
   );
-  const freeBox =
-    freePaddingBytes > 0 ? writeBox("free", new Uint8Array(freePaddingBytes - MIN_FREE_BOX_BYTES)) : null;
   const outParts: Uint8Array[] = [
     mp4Bytes.subarray(ftyp.start, ftyp.end),
-    patchedMoov,
-    ...(freeBox ? [freeBox] : []),
+    ...paddedMoovParts(patchedMoov, freePaddingBytes),
     ...keptBoxes.map((b) => mp4Bytes.subarray(b.start, b.end)),
   ];
   return { data: concat(...outParts), mode: "stream-faststart" };

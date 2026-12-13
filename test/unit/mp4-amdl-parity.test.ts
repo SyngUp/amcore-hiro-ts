@@ -104,6 +104,24 @@ function topLevelBoxes(buf: Uint8Array): Array<{ type: string; start: number; si
   return out;
 }
 
+function taggedHead(data: Uint8Array) {
+  const top = topLevelBoxes(data);
+  expect(top.map((b) => b.type)).toEqual(["ftyp", "moov", "mdat"]);
+  const udta = findChild(data, top[1]!.start + 8, top[1]!.end, "udta")!;
+  const meta = findChild(data, udta.dataStart, udta.end, "meta")!;
+  const ilst = findChild(data, meta.dataStart + 4, meta.end, "ilst")!;
+  let padding = 0;
+  eachBox(data, meta.dataStart + 4, meta.end, (b) => {
+    expect(b.type).not.toBe("skip");
+    if (b.type === "free") {
+      expect(b.start).toBe(ilst.end);
+      expect(data.subarray(b.dataStart, b.end).every((v) => v === 0)).toBe(true);
+      padding = b.size;
+    }
+  });
+  return { mdat: top[2]!.start, padding, meta };
+}
+
 function readFourCCLatin1(buf: Uint8Array, off: number): string {
   return String.fromCharCode(buf[off]!, buf[off + 1]!, buf[off + 2]!, buf[off + 3]!);
 }
@@ -113,6 +131,55 @@ const VALID_1X1_PNG = fromB64(
 );
 
 describe("AMDL M4A tagging & catalog metadata parity", () => {
+  it("folds legacy free/skip into meta and handles exact fit, tiny gaps and overflow", () => {
+    const ftyp = writeBox("ftyp", utf8("M4A "));
+    const moov = writeBox("moov", buildUdtaMetaBox({}));
+    const mdat = writeBox("mdat", utf8("sample"));
+    const tags = { title: "x" };
+    const growth = buildIlstBox(tags).length - buildIlstBox({}).length;
+    for (const gap of [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+      const src = concat(ftyp, moov, writeBox("skip", new Uint8Array(growth + gap - 16)), writeBox("free", new Uint8Array()), mdat);
+      const result = retagMP4(src, tags);
+      const fits = gap === 0 || gap >= 8;
+      expect(result.mode).toBe(fits ? "in-place-head" : "stream-faststart");
+      const head = taggedHead(result.data);
+      expect(head.padding).toBe(fits ? gap : FASTSTART_FREE_PADDING_BYTES);
+      if (fits) expect(head.mdat).toBe(src.length - mdat.length);
+      expect(result.data.subarray(head.mdat)).toEqual(mdat);
+    }
+    const src = concat(ftyp, moov, mdat);
+    expect(taggedHead(retagMP4(src, tags, { freePaddingBytes: 0 }).data).padding).toBe(0);
+    expect(() => retagMP4(src, tags, { freePaddingBytes: 7 })).toThrow(/freePaddingBytes/);
+    expect(() => retagMP4(src, tags, { freePaddingBytes: 0xffffffff })).toThrow(/freePaddingBytes/);
+  });
+
+  it("keeps meta flags, handler and opaque siblings through repeated edits", () => {
+    const handler = writeBox("hdlr", utf8("opaque-handler"));
+    const opaque = writeBox("abcd", utf8("opaque-sibling"));
+    const flags = new Uint8Array([0, 0, 1, 2]);
+    const unknown = writeBox("zzzz", utf8("unknown item"));
+    const meta = writeBox("meta", concat(
+      flags, handler, writeBox("skip", new Uint8Array(1024)), writeBox("ilst", unknown), opaque,
+    ));
+    const src = concat(
+      writeBox("ftyp", utf8("M4A ")), writeBox("moov", writeBox("udta", meta)), writeBox("mdat", utf8("sample")),
+    );
+    const lyrics = rewriteMP4Lyrics(src, "line");
+    const gain = retagMP4(lyrics.data, { custom: { REPLAYGAIN_TRACK_GAIN: "-4 dB" } });
+    for (const result of [lyrics, gain]) {
+      expect(result.mode).toBe("in-place-head");
+      expect(result.data.length).toBe(src.length);
+      const { meta, padding } = taggedHead(result.data);
+      expect(padding).toBeGreaterThan(8);
+      expect(result.data.slice(meta.dataStart, meta.dataStart + 4 + handler.length)).toEqual(concat(flags, handler));
+      expect(result.data.slice(meta.end - opaque.length, meta.end)).toEqual(opaque);
+      const ilst = findChild(result.data, meta.dataStart + 4, meta.end, "ilst")!;
+      const item = findChild(result.data, ilst.dataStart, ilst.end, "zzzz")!;
+      expect(result.data.slice(item.start, item.end)).toEqual(unknown);
+      expect(readMP4Tags(result.data).lyrics).toBe("line");
+    }
+  });
+
   it("formats multi-artist strings and builds AMDL-exact MP4TrackTags (sort tags, albumRelease, custom & multiCustom)", () => {
     expect(formatArtistList("A & B", ["A", "B"], "")).toBe("A & B");
     expect(formatArtistList("A & B", ["A", "B"], "; ")).toBe("A; B");
@@ -352,6 +419,35 @@ describe("AMDL M4A tagging & catalog metadata parity", () => {
 });
 
 describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, edit lists & re-tagging parity", () => {
+  it("replaces indexed FFmpeg mdta values without dropping other keys or duplicating titles", () => {
+    const path = join(tmpDir, "indexed.m4a");
+    execFileSync("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1", "-c:a", "alac",
+      "-movflags", "use_metadata_tags", "-metadata", "title=Original",
+      "-metadata", "artist=Artist", "-metadata", "special=custom",
+      "-metadata", "track=3/12", "-metadata", "disc=1/3", path,
+    ]);
+    for (const title of ["Changed", "Updated"]) {
+      const result = retagMP4(new Uint8Array(readFileSync(path)), { title });
+      writeFileSync(path, result.data);
+      const info = JSON.parse(execFileSync("ffprobe", [
+        "-v", "error", "-show_entries", "format_tags=title,artist,special", "-of", "json", path,
+      ], { encoding: "utf8" }));
+      expect(info.format.tags).toEqual({ title, artist: "Artist", special: "custom" });
+      expect(readMP4Tags(result.data).title).toBe(title);
+    }
+    const source = new Uint8Array(readFileSync(path));
+    const edited = retagMP4(source, { trackNumber: 7, discTotal: 4 });
+    expect(readMP4Tags(edited.data)).toMatchObject({ trackNumber: 7, trackTotal: 12, discNumber: 1, discTotal: 4 });
+    const deleted = retagMP4(source, {}, { deleteFields: ["tracktotal", "disknumber"] });
+    expect(readMP4Tags(deleted.data)).toMatchObject({ trackNumber: 3, trackTotal: 0, discNumber: 0, discTotal: 3 });
+    writeFileSync(path, edited.data);
+    const info = JSON.parse(execFileSync("ffprobe", [
+      "-v", "error", "-show_entries", "format_tags=track,disc", "-of", "json", path,
+    ], { encoding: "utf8" }));
+    expect(info.format.tags).toEqual({ track: "7/12", disc: "1/4" });
+  });
+
   it("writes canonical 16 KiB faststart free padding, preserves swre & trak/udta/ludt, normalizes headers, and passes ffmpeg/ffprobe", () => {
     const { init, fragments } = makeFragmentedAudio("alac", 44100);
     const cleanInit = transformInitSegment(init, 1.2);
@@ -382,7 +478,8 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     ]);
     const trakUdta = writeBox("udta", writeBox("ludt", writeBox("tlou", tlouPayload)));
     const swre = writeBox("swre", utf8("U\xc41.25.36.42"));
-    const moovUdta = writeBox("udta", swre);
+    const unknown = writeBox("zzzz", utf8("init metadata"));
+    const moovUdta = writeBox("udta", concat(swre, writeBox("meta", concat(new Uint8Array(4), writeBox("ilst", unknown)))));
 
     const trakParts: Uint8Array[] = [];
     eachBox(cleanInit, trak.dataStart, trak.end, (c) => {
@@ -423,10 +520,11 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
       { faststart: true, repairAlac: true },
     );
 
-    // 1. Canonical AMDL top-level layout: ftyp -> moov -> free(16 KiB) -> mdat
-    const top = topLevelBoxes(muxed.data);
-    expect(top.map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
-    expect(top[2]!.size).toBe(FASTSTART_FREE_PADDING_BYTES);
+    const head = taggedHead(muxed.data);
+    expect(head.padding).toBe(FASTSTART_FREE_PADDING_BYTES);
+    const items = findChild(muxed.data, head.meta.dataStart + 4, head.meta.end, "ilst")!;
+    const item = findChild(muxed.data, items.dataStart, items.end, "zzzz")!;
+    expect(muxed.data.slice(item.start, item.end)).toEqual(unknown);
 
     // 2. moov/udta children order: [swre, meta]
     const outMoov = findChild(muxed.data, 0, muxed.data.byteLength, "moov")!;
@@ -455,12 +553,14 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     execFileSync("ffmpeg", ["-v", "error", "-i", outPath, "-f", "null", "-"], { stdio: "pipe" });
 
     // 6. In-place head-slot lyrics rewrite (zero mdat shift, identical file length)!
-    const origMdatStart = top[3]!.start;
+    const origMdatStart = head.mdat;
     const rw1 = rewriteMP4Lyrics(muxed.data, "[00:00.50]Updated in place!");
     expect(rw1.changed).toBe(true);
     expect(rw1.mode).toBe("in-place-head");
     expect(rw1.data.byteLength).toBe(muxed.data.byteLength);
-    expect(topLevelBoxes(rw1.data)[3]!.start).toBe(origMdatStart);
+    expect(taggedHead(rw1.data).mdat).toBe(origMdatStart);
+    expect(taggedHead(rw1.data).padding).toBeLessThan(head.padding);
+    expect(rw1.data.subarray(origMdatStart)).toEqual(muxed.data.subarray(origMdatStart));
     expect(readMP4Lyrics(rw1.data)).toEqual({ lyrics: "[00:00.50]Updated in place!", ok: true });
     expect(readMP4CatalogId(rw1.data)).toBe(987654321n);
 
@@ -486,9 +586,9 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
       },
     );
     expect(retagged.mode).toBe("stream-faststart");
-    const overflowTop = topLevelBoxes(retagged.data);
-    expect(overflowTop.map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
-    expect(overflowTop[2]!.size).toBe(FASTSTART_FREE_PADDING_BYTES);
+    const overflow = taggedHead(retagged.data);
+    expect(overflow.padding).toBe(FASTSTART_FREE_PADDING_BYTES);
+    expect(retagged.data.subarray(overflow.mdat)).toEqual(muxed.data.subarray(origMdatStart));
     const retaggedTags = readMP4Tags(retagged.data);
     expect(retaggedTags.title).toBe("Overflow Remuxed");
     expect(retaggedTags.custom?.ARTISTS).toBe("Solo New");
@@ -616,7 +716,12 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     expect(u32be(muxed.data, elst.dataStart + 12)).toBe(AAC_PRIMING_SAMPLES);
 
     // Verify co64 is present instead of stco.
-    expect(findChild(muxed.data, stbl.dataStart, stbl.end, "co64")).not.toBeNull();
+    const co64 = findChild(muxed.data, stbl.dataStart, stbl.end, "co64")!;
+    expect(u64be(muxed.data, co64.dataStart + 8)).toBe(BigInt(taggedHead(muxed.data).mdat + 8));
+    const local = rewriteMP4Lyrics(muxed.data, "same slot");
+    expect(local.mode).toBe("in-place-head");
+    expect(local.data.slice(co64.start, co64.end)).toEqual(muxed.data.slice(co64.start, co64.end));
+    expect(taggedHead(local.data).mdat).toBe(taggedHead(muxed.data).mdat);
     expect(findChild(muxed.data, stbl.dataStart, stbl.end, "stco")).toBeNull();
 
     // Rewrite lyrics and force stream-faststart -> downgrades co64 to stco AND preserves raw 64-bit cnID!
@@ -625,6 +730,7 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     const rw = rewriteMP4Lyrics(muxed.data, "[00:01.00]Keep 64-bit cnID", { preferInPlace: false });
     expect(rw.changed).toBe(true);
     expect(rw.mode).toBe("stream-faststart");
+    expect(taggedHead(rw.data).padding).toBe(FASTSTART_FREE_PADDING_BYTES);
     expect(readMP4CatalogIdAtom(rw.data)).toEqual(origCnAtom);
     expect(readMP4CatalogId(rw.data)).toBe(bigCnId);
 
@@ -633,7 +739,8 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     const rwMdia = findChild(rw.data, rwTrak.dataStart, rwTrak.end, "mdia")!;
     const rwMinf = findChild(rw.data, rwMdia.dataStart, rwMdia.end, "minf")!;
     const rwStbl = findChild(rw.data, rwMinf.dataStart, rwMinf.end, "stbl")!;
-    expect(findChild(rw.data, rwStbl.dataStart, rwStbl.end, "stco")).not.toBeNull();
+    const stco = findChild(rw.data, rwStbl.dataStart, rwStbl.end, "stco")!;
+    expect(u32be(rw.data, stco.dataStart + 8)).toBe(taggedHead(rw.data).mdat + 8);
     expect(findChild(rw.data, rwStbl.dataStart, rwStbl.end, "co64")).toBeNull();
 
     const co64Path = join(tmpDir, "co64-retagged.m4a");

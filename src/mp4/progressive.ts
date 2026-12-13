@@ -20,12 +20,11 @@ import {
   type Box,
 } from "./box.js";
 import { buildUdtaMetaBox, type MP4TrackTags } from "./tags.js";
+import { compactUdta, paddedMoovParts } from "./metadata.js";
 
 /**
- * Trailing `free` box cushion kept right after `moov` in canonical faststart layout
- * (`ftyp -> moov -> free(16 KiB) -> mdat`), matching AMDL's `faststartFreePaddingBytes`,
- * so downstream taggers (Apple Music.app, TagLib, Mutagen, Mp3tag, AMDL rewriteLyrics)
- * can update metadata in-place without shifting `mdat`.
+ * `free` immediately after `ilst` lets TagLib and Mutagen update metadata
+ * without shifting `mdat`. Untagged movies without `ilst` use a top-level slot.
  */
 export const FASTSTART_FREE_PADDING_BYTES = 16 * 1024;
 export const MIN_MP4_FREE_BOX_BYTES = 8;
@@ -364,8 +363,8 @@ function encodeEdts(flags: number, entries: ElstEntry[]): Uint8Array {
   return writeBox("edts", writeBox("elst", body));
 }
 
-function buildFreeBox(totalSizeBytes: number): Uint8Array | null {
-  if (totalSizeBytes === 0) return null;
+function validatePadding(totalSizeBytes: number): void {
+  if (totalSizeBytes === 0) return;
   if (
     !Number.isInteger(totalSizeBytes) ||
     totalSizeBytes < MIN_MP4_FREE_BOX_BYTES ||
@@ -375,7 +374,30 @@ function buildFreeBox(totalSizeBytes: number): Uint8Array | null {
       `progressive mux: freePaddingBytes must be 0 or between ${MIN_MP4_FREE_BOX_BYTES} and ${MAX_UINT32}, got ${totalSizeBytes}`,
     );
   }
-  return writeBox("free", new Uint8Array(totalSizeBytes - MIN_MP4_FREE_BOX_BYTES));
+}
+
+function assembleProgressive(
+  ftyp: Uint8Array,
+  buildMoov: (offset: bigint) => Uint8Array,
+  mdat: Uint8Array,
+  mdatHeaderSize: number,
+  faststart: boolean,
+  padding: number,
+): Uint8Array {
+  const base = BigInt(ftyp.length + mdatHeaderSize);
+  if (!faststart) {
+    // Explicit tail padding travels with moov, not with the audio.
+    return concat(ftyp, mdat, ...paddedMoovParts(buildMoov(base), padding));
+  }
+  // Count the slot once. Don't allocate or copy its zeros during stco/co64 convergence.
+  const start = base + BigInt(padding);
+  let moov = buildMoov(start);
+  for (let iter = 0; iter < 16; iter++) {
+    const next = buildMoov(start + BigInt(moov.length));
+    if (next.length === moov.length) return concat(ftyp, ...paddedMoovParts(next, padding), mdat);
+    moov = next;
+  }
+  throw new Error("progressive mux: chunk offsets failed to converge");
 }
 
 function normalizeMvhdHeader(m: MvhdInfo): void {
@@ -968,8 +990,7 @@ export interface ProgressiveMuxOptions {
   /** Place moov before mdat (faststart). Default true. */
   faststart?: boolean;
   /**
-   * Size in bytes of the trailing `free` box cushion placed right after `moov`
-   * in faststart layout (`ftyp -> moov -> free -> mdat`).
+   * Size in bytes of the `free` box immediately after `ilst` (after `moov` if absent).
    * Default: `FASTSTART_FREE_PADDING_BYTES` (16 KiB) when `faststart` is true, `0` when false.
    * Pass `0` to omit the `free` box, or an integer >= 8.
    */
@@ -990,7 +1011,7 @@ export interface ProgressiveMuxResult {
 
 /**
  * Flattens a decrypted init segment + decrypted fMP4 fragments (including multi-moof segments)
- * into a standard progressive M4A aligned with AMDL (`ftyp -> moov -> free(16 KiB) -> mdat`),
+ * into a standard progressive M4A (`ftyp -> moov -> mdat`, with 16 KiB of metadata padding),
  * with iTunes metadata (`ilst/covr/©lyr/cnID`), `moov/udta` & `trak/udta` (`ludt`) preservation,
  * fragment `sgpd/sbgp` (`roll`) flattening, ALAC 24/192 `stsd` normalization, and optional ALAC repair.
  */
@@ -1036,7 +1057,7 @@ export function muxProgressiveM4A(
 
   const trexDefaults = parseTrexDefaults(cleanInit, moovBox);
   const ftyp = buildFtypBox("M4A ");
-  const freeBox = buildFreeBox(freePaddingBytes);
+  validatePadding(freePaddingBytes);
 
   const mdatChunks: Uint8Array[] = [];
   let mdatWritten = 0n;
@@ -1272,29 +1293,8 @@ export function muxProgressiveM4A(
     return writeBox("moov", concat(encodeMvhd(mvhd), trak, udta));
   };
 
-  const baseMdatStart = BigInt(ftyp.byteLength + (freeBox?.byteLength ?? 0) + mdatHeaderSize);
-
-  if (!faststart) {
-    return {
-      data: concat(ftyp, ...(freeBox ? [freeBox] : []), mdatBox, buildMoov(baseMdatStart)),
-      repairedAlacPackets,
-      alacRepairReport,
-    };
-  }
-
-  // Faststart: moov sits immediately after ftyp (before free? + mdat), so chunk offsets shift by moov.byteLength.
-  let moov = buildMoov(baseMdatStart);
-  for (let iter = 0; iter < 16; iter++) {
-    const shift = BigInt(moov.byteLength);
-    const next = buildMoov(baseMdatStart + shift);
-    if (next.byteLength === moov.byteLength) {
-      moov = next;
-      break;
-    }
-    moov = next;
-  }
   return {
-    data: concat(ftyp, moov, ...(freeBox ? [freeBox] : []), mdatBox),
+    data: assembleProgressive(ftyp, buildMoov, mdatBox, mdatHeaderSize, faststart, freePaddingBytes),
     repairedAlacPackets,
     alacRepairReport,
   };
@@ -1331,7 +1331,7 @@ export function muxProgressiveMP4(
   const movieTimescale = mvhd.timescale || 1000;
 
   const ftyp = buildFtypBox("mp42");
-  const freeBox = buildFreeBox(freePaddingBytes);
+  validatePadding(freePaddingBytes);
   const mdatChunks: Uint8Array[] = [];
   let mdatWritten = 0n;
 
@@ -1655,7 +1655,7 @@ export function muxProgressiveMP4(
   const existingMoovUdta = existingMoovUdtaBox
     ? tracks[0]!.cleanInit.slice(existingMoovUdtaBox.start, existingMoovUdtaBox.end)
     : undefined;
-  const udta = tags ? buildUdtaMetaBox(tags, existingMoovUdta) : existingMoovUdta ?? null;
+  const udta = tags ? buildUdtaMetaBox(tags, existingMoovUdta) : compactUdta(existingMoovUdta);
 
   const buildMoov = (mdatDataOffset: bigint): Uint8Array => {
     const traks = builtTracks.map((bt) => {
@@ -1682,28 +1682,8 @@ export function muxProgressiveMP4(
     return writeBox("moov", concat(encodeMvhd(mvhd), ...traks, ...(udta ? [udta] : [])));
   };
 
-  const baseMdatStart = BigInt(ftyp.byteLength + (freeBox?.byteLength ?? 0) + mdatHeaderSize);
-
-  if (!faststart) {
-    return {
-      data: concat(ftyp, ...(freeBox ? [freeBox] : []), mdatBox, buildMoov(baseMdatStart)),
-      repairedAlacPackets,
-      alacRepairReport,
-    };
-  }
-
-  let moov = buildMoov(baseMdatStart);
-  for (let iter = 0; iter < 16; iter++) {
-    const shift = BigInt(moov.byteLength);
-    const next = buildMoov(baseMdatStart + shift);
-    if (next.byteLength === moov.byteLength) {
-      moov = next;
-      break;
-    }
-    moov = next;
-  }
   return {
-    data: concat(ftyp, moov, ...(freeBox ? [freeBox] : []), mdatBox),
+    data: assembleProgressive(ftyp, buildMoov, mdatBox, mdatHeaderSize, faststart, freePaddingBytes),
     repairedAlacPackets,
     alacRepairReport,
   };
