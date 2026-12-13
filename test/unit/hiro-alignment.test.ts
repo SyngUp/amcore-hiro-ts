@@ -1142,17 +1142,26 @@ describe("Hiro feature alignment", () => {
         sampleDuration: 3000,
         sampleFlags: [0x02000000, 0x00010000], // sample 1 sync, sample 2 non-sync
       });
+      const tracks = [
+        { cleanInit: vInit, decryptedFragments: [vFragSync], trackId: 1 },
+        { cleanInit: aInit, decryptedFragments: [aFrag1], trackId: 2 },
+      ];
+      const untagged = muxProgressiveMP4(tracks);
+      expect(parseTopLevelBoxes(untagged.data, false).map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
       const prog = muxProgressiveMP4(
-        [
-          { cleanInit: vInit, decryptedFragments: [vFragSync], trackId: 1 },
-          { cleanInit: aInit, decryptedFragments: [aFrag1], trackId: 2 },
-        ],
+        tracks,
         { title: "Progressive MV", mediaKind: 6 },
         { faststart: true },
       );
       const progBoxes = parseTopLevelBoxes(prog.data, false);
-      expect(progBoxes.map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
+      expect(progBoxes.map((b) => b.type)).toEqual(["ftyp", "moov", "mdat"]);
       const moov = findChild(prog.data, 0, prog.data.byteLength, "moov")!;
+      const udta = findChild(prog.data, moov.dataStart, moov.end, "udta")!;
+      const meta = findChild(prog.data, udta.dataStart, udta.end, "meta")!;
+      const ilst = findChild(prog.data, meta.dataStart + 4, meta.end, "ilst")!;
+      const free = findChild(prog.data, meta.dataStart + 4, meta.end, "free")!;
+      expect(free.start).toBe(ilst.end);
+      expect(free.size).toBe(16 * 1024);
       let trakCount = 0;
       let foundStss = false;
       eachBox(prog.data, moov.dataStart, moov.end, (b) => {
@@ -1424,7 +1433,7 @@ describe("Hiro feature alignment", () => {
       const radioOut = await dl.downloadRadio("ra.999", { muxer: "progressive", embedCover: false });
       expect(radioOut.stationType).toBe("episode");
       expect(radioOut.recording?.data.byteLength).toBeGreaterThan(0);
-      expect(parseTopLevelBoxes(radioOut.recording!.data, false).map((b) => b.type)).toEqual(["ftyp", "moov", "free", "mdat"]);
+      expect(parseTopLevelBoxes(radioOut.recording!.data, false).map((b) => b.type)).toEqual(["ftyp", "moov", "mdat"]);
     });
 
     it("pins all Android models to dt:66, normalizes legacy UAs, maps Turkey storefront, and retries SetUserAndReset", async () => {
