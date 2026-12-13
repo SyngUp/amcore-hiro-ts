@@ -528,6 +528,12 @@ export function serviceErrorHint(
   if (customerMessage && customerMessage.startsWith("AMD-Action:subPlaybackDispatch")) {
     return "transient AMD clock/OTP sync refusal; verify system clock or retry with synced authoritative time";
   }
+  if (customerMessage && customerMessage.startsWith("AMD-Action::SM")) {
+    return "AMD device/clock sync rejected during sign-in; check system clock synchronization and retry provisioning";
+  }
+  if (customerMessage && customerMessage.startsWith("AMD-Action::RP")) {
+    return "AMD device profile mismatch; re-provision device and sign in again";
+  }
   return "";
 }
 

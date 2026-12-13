@@ -227,6 +227,10 @@ export class StoreAuthClient {
     return this.userAgent;
   }
 
+  get activeStorefront(): string {
+    return this.storefront;
+  }
+
   /** Rebinds AMD proofs, GUID, and User-Agent from a freshly provisioned DeviceProfileFile. */
   adoptDevice(device: DeviceProfileFile): void {
     this.device = device;
@@ -476,6 +480,7 @@ export interface LoginOptions {
   existingDevice?: DeviceProfileFile | null;
   /** Optional explicit GSA/GSD pre-provisioning before login instead of first-boot SP bootstrap. */
   preProvision?: boolean;
+  clock?: AuthoritativeClock;
   twoFactorCode?: string;
   onTwoFactorRequired?: () => Promise<string>;
   onDeviceReady?: (device: DeviceProfileFile) => void;
@@ -510,13 +515,16 @@ export async function provisionAndLogin(
       ? existing
       : null;
 
+  const clock = opts?.clock ?? new AuthoritativeClock();
+
   if (!device && opts?.preProvision) {
     opts?.onStage?.("创建确定性设备凭证 (GSA/GSD Provisioning)");
-    device = await provisionStore(http, id, DEFAULT_STOREFRONT, opts?.signal);
+    device = await provisionStore(http, id, DEFAULT_STOREFRONT, opts?.signal, { clock });
     opts?.onDeviceReady?.(device);
   }
 
   const authClient = new StoreAuthClient(http, device, {
+    clock,
     guid: device?.guid || id.guid,
     userAgent: device ? deviceProfileUserAgent(device) : androidUserAgent(id.androidId),
     storefront: device?.storefront || DEFAULT_STOREFRONT,
@@ -526,7 +534,7 @@ export async function provisionAndLogin(
   // devices (no ADI yet): an existing provisioned profile must never be
   // overwritten by an unexpected SP challenge (Hiro 5b25dbe).
   if (!device) {
-    authClient.provisioner = async (spim) => {
+    authClient.provisioner = async (spim, _result, response) => {
       let finishUrl: string | undefined;
       try {
         const bag = await authClient.loadBag(opts?.signal);
@@ -536,10 +544,16 @@ export async function provisionAndLogin(
       } catch {
         // provisionStoreFromChallenge will fetch bag if finishUrl is absent
       }
+      const spStorefront =
+        header(response, "x-set-apple-store-front").trim() ||
+        header(response, "x-apple-store-front").trim() ||
+        authClient.activeStorefront ||
+        DEFAULT_STOREFRONT;
       const provisioned = await provisionStoreFromChallenge(http, id, spim, {
-        storefront: DEFAULT_STOREFRONT,
+        storefront: spStorefront,
         finishUrl,
         userAgent: authClient.activeUserAgent,
+        clock: authClient.clock,
         signal: opts?.signal,
       });
       device = provisioned;
@@ -562,7 +576,9 @@ export async function provisionAndLogin(
     // Fallback to explicit GSA/GSD provisioning only if Apple confirmed login
     // without issuing an AMD-Action::SP challenge.
     opts?.onStage?.("补齐设备凭证 (GSA/GSD Provisioning)");
-    device = await provisionStore(http, id, session.storefront || DEFAULT_STOREFRONT, opts?.signal);
+    device = await provisionStore(http, id, session.storefront || DEFAULT_STOREFRONT, opts?.signal, {
+      clock: authClient.clock,
+    });
     opts?.onDeviceReady?.(device);
   }
 
