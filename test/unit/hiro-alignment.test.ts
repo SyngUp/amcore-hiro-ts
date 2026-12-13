@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AMD_ACTION_HEADER,
   AMD_DATA_HEADER,
@@ -13,6 +13,8 @@ import {
   isClockAuthoritativeResponse,
   openSAPSession,
   provisionStore,
+  provisionStoreFromChallenge,
+  StoreProvisioningSession,
   serviceErrorHint,
   storefrontRegion,
 } from "../../src/account/index.js";
@@ -103,7 +105,7 @@ import {
   type RadioStationInfo,
 } from "../../src/radio.js";
 import type { DeviceProfileFile, StoreSessionFile } from "../../src/store/types.js";
-import { concat, putU16be, putU32be, putU64be, toB64, u32be, u64be, utf8 } from "../../src/util/bytes.js";
+import { concat, fromHex, putU16be, putU32be, putU64be, toB64, u32be, u64be, utf8 } from "../../src/util/bytes.js";
 import { plistEncode } from "../../src/util/plist.js";
 
 function makeResp(
@@ -598,6 +600,96 @@ describe("Hiro feature alignment", () => {
       expect(serviceErrorHint("-29004")).toContain("invalid device state");
       expect(serviceErrorHint("5113")).toContain("FairPlay subscription keybag/sbsync refresh refused");
       expect(serviceErrorHint("3006")).toContain("account authorization refused");
+      expect(serviceErrorHint("", "", "", "AMD-Action::SM")).toContain("system clock");
+      expect(serviceErrorHint("", "", "", "AMD-Action::RP")).toContain("re-provision");
+    });
+
+    it("syncs authoritative clock across GSA/GSD and SP challenge provisioning and emits uint64-max store profile", async () => {
+      // gsas.apple.com and gsd.apple.com are authoritative provisioning hosts.
+      expect(isClockAuthoritativeResponse("https://gsas.apple.com/grandslam/lookup", new Map())).toBe(true);
+      expect(isClockAuthoritativeResponse("https://gsd.apple.com/grandslam/MidService/startMachineProvisioning", new Map())).toBe(true);
+
+      // 1. provisionStore updates X-Apple-I-Client-Time from authoritative bag.xml Date header.
+      const provId = buildIdentity("4b83c5e60a33f2d6");
+      let gsaClientTime = "";
+      const gsaClock = new AuthoritativeClock();
+      const gsaHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          if (req.url.includes("bag.xml")) {
+            return makeResp(
+              200,
+              plistEncode({ urlBag: { "amd-finish-provisioning": "https://auth.itunes.apple.com/finish" } }),
+              { date: "Fri, 01 Jan 2027 00:00:00 GMT" },
+              req.url,
+            );
+          }
+          gsaClientTime = req.headers?.["X-Apple-I-Client-Time"] ?? "";
+          return makeResp(500, "", {}, req.url);
+        },
+      };
+      await expect(provisionStore(gsaHttp, provId, "143462-1,29", undefined, { clock: gsaClock })).rejects.toThrow(/HTTP 500/);
+      expect(gsaClientTime).toMatch(/^2027-01-01T00:00:0[0-5]Z$/);
+
+      // 2. StoreProvisioningSession matches Hiro reference CPIM/PTM vector and emits uint64-max profile.
+      const pattern = (len: number, seed: number, step: number) =>
+        Uint8Array.from({ length: len }, (_, i) => (seed + i * step) & 0xff);
+      const refSpim = fromHex(
+        "00000004000000f03ea2f4301b83567fe95f547db9efbfbe3469df821bcb33a10f792796f813c50e3ad0da465d682a191f8d81ad5a3ee4fdbcf97073bcf887e9bec4bfd976fa01d015b02b4e41be97b059acfbf69e1bf6146215c7259170758868c3178777d0053fbcec8cbbe9ffef573c1d7254126ba4a5eace963902fe1e314ce8c160c0a89aa3ed88603bc04ee00758bff7795d878fb2df56203bf0c9f8fa852a473726695953c4abc7f4b22062087823c5cc3c4cb360032ae54125b6330a2c932da1118a5ce8e2eddb51e60e0ab1851bbfda47c6d035a9597de9cf18e8534fa41e574037ba32af251e870365ca54f7b26af45bb0415c44494e53585d62676c71767b80858a8f00000034000000048f9295989b9ea1a4a7aaadb0b3b6b9bcbfc2c5c8cbced1d4d7dadde0e3e6e9eceff2f5f8fbfe0104070a0d101316191ced9281d8896f603cf15dcb7461b423f2c6070ac5a9838a16aabbcc",
+      );
+      const refCpim = fromHex(
+        "00000004c0c3c6c9cccfd2d5d8dbdee1e4e7eaed00000090162556ff5d7674d8e1d9af045b4f86d7e39b37a9649bbd8508916f4f302781ce1de1c7fa08a3fbb74865dc8d2d7d564f2df374268f7e0c7d194d187d48028814c8d251b6cd677b1aa343e98a90ceff3f0bd689b4e0aa765006560bf33800ccc4c0dc2385007cd99652b43ecb751f561974a9212979e73bc7cdff9cbe7fd227d88f71c92d096c2aca191254e55c631f0d5a9a1d5fd14daed212464968a243857d24f2dc3cb4e493d194bf1d78f81c207600000034000000048f9295989b9ea1a4a7aaadb0b3b6b9bcbfc2c5c8cbced1d4d7dadde0e3e6e9eceff2f5f8fbfe0104070a0d101316191ced9281d8",
+      );
+      const refPtm = fromHex(
+        "00000004b1b6bbc0c5cacfd4d9dee3e8edf2f7fc000001400e447b6ed068030790ee636c7ce50a6784011c52726a6de417e022c4641259fb6fb844fd741c64e37817e5d259589e88ac7b0dd606da826f957e3d3a69329a639f1c7143504ed026d79525b30315498a893e228fb0ace2cba69f531ea2462f46b14d6a5b13e97aea77fe099ac2b51e160b51e62eb5ebcfb17f114589aa6df535f45e4a6fba1eaa580d4d530f08aa6a6ce2e1c110bdb6bed63ed24801b19090a7b576b91e1494459d781138ce233c50bf3d390bd8ff863995b715b1bd1ee4c8dfa89cfed6c4edbb093e36a316e250f00982f90eeff1e04f114a883c87c296d022521ac5deb7c8c318b97819b409a58c56fe95cd100cc5201ed622f13762405cfe4258a4dd3e3a88ebe9235379d37aae68c7b8a3673cccb73fa5a316ce38114a0da49864a2f37a282654229ce2682c845f3ae7e311976d792afda1263f291287afed9281d83ae7b4e259ef8b06e0265b542a2f7d2890a5743e50515253545556",
+      );
+      const entBody = pattern(84, 0x30, 0x05);
+      const sess = new StoreProvisioningSession(
+        refSpim,
+        fromHex(
+          "050c001a21282f363d4400525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7be",
+        ),
+        pattern(20, 0x61, 0x07),
+        {
+          sessionRandom: entBody.subarray(0, 32),
+          firstNonce: entBody.subarray(32, 52),
+          secondNonce: entBody.subarray(52, 72),
+          padding: entBody.subarray(72, 84),
+        },
+        pattern(16, 0xc0, 0x03),
+        1743703500,
+      );
+      expect(toHex(sess.request())).toBe(toHex(refCpim));
+      const state = sess.finish(refPtm, pattern(16, 0xe1, 0x03));
+      expect(state.profile).toBe("0xffffffffffffffff");
+
+      // 3. provisionStoreFromChallenge uses shared AuthoritativeClock and storefront Accept-Language,
+      // and updates clock from the finish endpoint Date header.
+      const spClock = new AuthoritativeClock();
+      spClock.offsetSeconds = 600;
+      const nowSpy = vi.spyOn(spClock, "nowSeconds");
+      let finishAcceptLanguage = "";
+      const spHttp: HttpClient = {
+        async do(req: HttpRequest): Promise<HttpResponse> {
+          finishAcceptLanguage = req.headers?.["Accept-Language"] ?? "";
+          return makeResp(
+            500,
+            "",
+            { date: "Sat, 02 Jan 2027 12:00:00 GMT" },
+            req.url,
+          );
+        },
+      };
+      await expect(
+        provisionStoreFromChallenge(spHttp, provId, refSpim, {
+          storefront: "143462-1,31",
+          finishUrl: "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+          clock: spClock,
+        }),
+      ).rejects.toThrow(/HTTP 500/);
+      expect(nowSpy).toHaveBeenCalled();
+      expect(finishAcceptLanguage).toBe("ja-JP");
+      const syncedNow = spClock.nowSeconds();
+      expect(Math.abs(syncedNow - Math.floor(Date.parse("2027-01-02T12:00:00Z") / 1000))).toBeLessThanOrEqual(5);
     });
 
     it("guards GSA provisioning redirects and endpoint hosts across arbitrary HttpClients", async () => {

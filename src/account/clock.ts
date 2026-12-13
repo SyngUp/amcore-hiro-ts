@@ -9,6 +9,8 @@ const CLOCK_AUTHORITATIVE_HOSTS = new Set([
   "init.itunes.apple.com",
   "auth.itunes.apple.com",
   "gsa.apple.com",
+  "gsas.apple.com",
+  "gsd.apple.com",
   "idmsa.apple.com",
   "setup.icloud.com",
 ]);

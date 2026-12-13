@@ -15,6 +15,7 @@ import { plistDecodeDict, plistEncode, type PlistDict } from "../util/plist.js";
 import type { DeviceProfileFile } from "../store/types.js";
 import { concat, fromB64, fromUtf8, putU32be, putU64be, toB64, toHex, u32be, utf8 } from "../util/bytes.js";
 import { cryptoRandom as randomBytes } from "../util/rng.js";
+import { AuthoritativeClock } from "./clock.js";
 import { adiParamEndData, adiParamRequestData } from "./auth-tables.generated.js";
 import { adjustHardwareMixer, adjustHardwareSeed, provRotl8 } from "./provisioning-adjust.generated.js";
 
@@ -138,7 +139,7 @@ const PROV_STATE_SIZE = 384;
 const PROV_STORE_PKT_LEN = 260;
 const PROV_CHALLENGE_MIN = 324;
 const PROV_PTM_MARKER = 0xed9281d8;
-const PROFILE_STORE = 0x33;
+const PROFILE_STORE = "0xffffffffffffffff";
 
 export interface BodyEntropy {
   sessionRandom: Uint8Array; // 32B
@@ -738,6 +739,7 @@ async function doGsaRequest(http: HttpClient, req: HttpRequest): Promise<HttpRes
 export interface ProvisionStoreOptions {
   startUrl?: string;
   startHeaders?: Record<string, string>;
+  clock?: AuthoritativeClock;
   nowMs?: number;
 }
 
@@ -746,6 +748,7 @@ export interface ProvisionChallengeOptions {
   finishUrl?: string;
   userAgent?: string;
   locale?: string;
+  clock?: AuthoritativeClock;
   nowMs?: number;
   signal?: AbortSignal;
 }
@@ -775,6 +778,7 @@ async function finishStoreSession(
     deviceID: string;
     localUserHash?: string;
     userAgent: string;
+    clock?: AuthoritativeClock | null;
     signal?: AbortSignal;
   },
 ): Promise<DeviceProfileFile> {
@@ -791,6 +795,7 @@ async function finishStoreSession(
     body: finishReq,
     signal: params.signal,
   });
+  params.clock?.updateFromResponse(finishResp.url || params.finishURL, finishResp.headers);
   if (finishResp.status !== 200) {
     throw new Error(`auth: finish provisioning failed (HTTP ${finishResp.status})`);
   }
@@ -828,8 +833,10 @@ export async function provisionStore(
   const hwHash = hardwareHashFromAndroidID(id.androidId);
   const storeGUID = id.storeGuid || storeGUIDFromAndroidID(id.androidId);
   const deviceID = id.deviceId || deviceIDFromAndroidID(id.androidId);
-  const now = new Date(opts?.nowMs ?? Date.now());
-  const clientTime = now.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const clock = opts?.nowMs === undefined ? (opts?.clock ?? new AuthoritativeClock()) : null;
+  const formatClientTime = (unixSec: number) =>
+    new Date(unixSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const initialUnixSec = opts?.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : clock!.nowSeconds();
   const storeAgent = androidUserAgent(id.androidId);
   const { locale, timeZone } = storefrontRegion(sf);
   const localUserHash = toHex(sha256(utf8(deviceID)));
@@ -845,7 +852,7 @@ export async function provisionStore(
     "X-Mme-Device-Id": deviceID,
     "X-Apple-I-MD-LU": localUserHash,
     "X-Apple-Client-App-Name": "Music",
-    "X-Apple-I-Client-Time": clientTime,
+    "X-Apple-I-Client-Time": formatClientTime(initialUnixSec),
     "X-Apple-I-TimeZone": timeZone,
     "X-Apple-Locale": locale,
     "X-MMe-Client-Info": androidClientInfo(id.androidId),
@@ -858,6 +865,9 @@ export async function provisionStore(
     headers: adiHeaders,
     signal,
   });
+  if (clock?.updateFromResponse(bagResp.url || STORE_BAG_URL, bagResp.headers)) {
+    controlHeaders["X-Apple-I-Client-Time"] = formatClientTime(clock.nowSeconds());
+  }
   if (bagResp.status !== 200) throw new Error(`auth: bag request failed (HTTP ${bagResp.status})`);
   let bag = decodePlistOrJSON(bagResp.body);
   const urlBag = asDict(bag.urlBag);
@@ -882,6 +892,9 @@ export async function provisionStore(
       throw new Error(`auth: GSA lookup: ${annotated.message}`, { cause: annotated });
     }
     if (lookupResp.status !== 200) throw new Error(`auth: GSA lookup failed (HTTP ${lookupResp.status})`);
+    if (clock?.updateFromResponse(lookupResp.url || GSA_LOOKUP_URL, lookupResp.headers)) {
+      controlHeaders["X-Apple-I-Client-Time"] = formatClientTime(clock.nowSeconds());
+    }
     const lookup = decodePlistOrJSON(lookupResp.body);
     const urls = asDict(lookup.urls);
     startURL = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
@@ -925,6 +938,7 @@ export async function provisionStore(
   if (startResp.status !== 200) {
     throw new Error(`auth: start provisioning failed (HTTP ${startResp.status})`);
   }
+  clock?.updateFromResponse(startResp.url || startURL, startResp.headers);
   const startDoc = decodePlistOrJSON(startResp.body);
   const started = asDict(startDoc.Response);
   if (!started) throw new Error("auth: start provisioning missing Response");
@@ -948,7 +962,7 @@ export async function provisionStore(
       padding: randomBytes(12),
     },
     randomBytes(16),
-    Math.floor(now.getTime() / 1000),
+    opts?.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : clock!.nowSeconds(),
   );
 
   // 4. FinishProvisioning
@@ -961,6 +975,7 @@ export async function provisionStore(
     deviceID,
     localUserHash: effectiveLU,
     userAgent: storeAgent,
+    clock,
     signal,
   });
 }
@@ -989,7 +1004,7 @@ export async function provisionStoreFromChallenge(
   const hwHash = hardwareHashFromAndroidID(id.androidId);
   const storeGUID = id.storeGuid || storeGUIDFromAndroidID(id.androidId);
   const deviceID = id.deviceId || deviceIDFromAndroidID(id.androidId);
-  const now = new Date(opts?.nowMs ?? Date.now());
+  const clock = opts?.nowMs === undefined ? (opts?.clock ?? new AuthoritativeClock()) : null;
   const agent = opts?.userAgent?.trim() || (id.androidId ? androidUserAgent(id.androidId) : DEFAULT_AGENT);
   const language = (opts?.locale?.trim() || storefrontRegion(sf).locale).replace("_", "-");
 
@@ -1007,6 +1022,7 @@ export async function provisionStoreFromChallenge(
       headers: adiHeaders,
       signal: opts?.signal,
     });
+    clock?.updateFromResponse(bagResp.url || STORE_BAG_URL, bagResp.headers);
     if (bagResp.status !== 200) throw new Error(`auth: bag request failed (HTTP ${bagResp.status})`);
     let bag = decodePlistOrJSON(bagResp.body);
     const urlBag = asDict(bag.urlBag);
@@ -1027,7 +1043,7 @@ export async function provisionStoreFromChallenge(
       padding: randomBytes(12),
     },
     randomBytes(16),
-    Math.floor(now.getTime() / 1000),
+    opts?.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : clock!.nowSeconds(),
   );
 
   return finishStoreSession(http, sess, {
@@ -1038,6 +1054,7 @@ export async function provisionStoreFromChallenge(
     storefront: sf,
     deviceID,
     userAgent: agent,
+    clock,
     signal: opts?.signal,
   });
 }
