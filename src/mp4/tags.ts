@@ -400,8 +400,8 @@ export function buildUdtaMetaBox(
   rawPreservedCnIdAtom?: Uint8Array,
   preservedUnknownAtoms?: readonly Uint8Array[],
 ): Uint8Array {
-  const unknown = preservedUnknownAtoms ?? (existingUdta && readUnknownIlstAtoms(existingUdta, tags));
-  const ilst = buildIlstBox(tags, rawPreservedCnIdAtom, unknown);
+  const extras = !preservedUnknownAtoms && existingUdta ? collectIlstExtras(existingUdta, tags) : undefined;
+  const ilst = buildIlstBox(extras?.tags ?? tags, rawPreservedCnIdAtom, preservedUnknownAtoms ?? extras?.unknown);
   return compactUdta(existingUdta, ilst);
 }
 
@@ -684,8 +684,8 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
 
 // FFmpeg use_metadata_tags stores items by one-based index, not fourCC.
 // Drop only the values superseded by this edit. Never renumber the keys table.
-function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string>): Set<number> {
-  const indices = new Set<number>();
+function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string>): Map<number, string> {
+  const indices = new Map<number, string>();
   const root = readBox(udta, 0);
   const meta = findChild(udta, root.dataStart, root.end, "meta");
   if (!meta) return indices;
@@ -710,7 +710,7 @@ function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: Read
     if (size < 8 || off + size > keys.end) throw new Error("mp4: invalid key size");
     if (fromUtf8(udta.subarray(off + 4, off + 8)) === "mdta") {
       const name = fromUtf8(udta.subarray(off + 8, off + size)).toLowerCase();
-      if (fields.get(name)?.some((field) => tags[field] || deleted.has(field.toLowerCase()))) indices.add(i);
+      if (fields.get(name)?.some((field) => tags[field] || deleted.has(field.toLowerCase()))) indices.set(i, name);
     }
     off += size;
   }
@@ -718,13 +718,27 @@ function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: Read
 }
 
 /** Collects unknown `ilst` child atoms (e.g. `©too`, non-iTunes `----`) to preserve verbatim on merge. */
-function readUnknownIlstAtoms(udta: Uint8Array, tags: MP4TrackTags, deleted: ReadonlySet<string> = new Set()): Uint8Array[] {
+function collectIlstExtras(udta: Uint8Array, input: MP4TrackTags, deleted: ReadonlySet<string> = new Set()) {
+  const tags = { ...input };
   const unknown: Uint8Array[] = [];
   const ilst = locateIlstInMoov(udta, 0, udta.length);
-  if (!ilst) return unknown;
+  if (!ilst) return { tags, unknown };
   const replaced = replacedMDTAIndices(udta, tags, deleted);
   eachBox(udta, ilst.dataStart, ilst.end, (atom) => {
-    if (replaced.has(u32be(udta, atom.start + 4))) return;
+    const key = replaced.get(u32be(udta, atom.start + 4));
+    if (key) {
+      // FFmpeg stores both components in a single UTF-8 value. Carry over
+      // the untouched half when converting a partial edit to trkn/disk.
+      if (key === "track" || key === "disc") {
+        const data = findChild(udta, atom.dataStart, atom.end, "data");
+        if (!data || data.dataStart + 8 > data.end) return;
+        const pair = /^(\d+)(?:\/(\d+))?$/.exec(fromUtf8(udta.subarray(data.dataStart + 8, data.end)).trim());
+        if (!pair) return;
+        if (!deleted.has(`${key}number`)) tags[`${key}Number`] ??= Number(pair[1]);
+        if (!deleted.has(`${key}total`)) tags[`${key}Total`] ??= Number(pair[2] ?? 0);
+      }
+      return;
+    }
     const fourCC = readFourCCLatin1(udta, atom.start + 4);
     if (!KNOWN_ILST_FOURCCS.has(fourCC)) {
       unknown.push(udta.subarray(atom.start, atom.end));
@@ -738,7 +752,7 @@ function readUnknownIlstAtoms(udta: Uint8Array, tags: MP4TrackTags, deleted: Rea
       if (mean && mean !== "com.apple.iTunes") unknown.push(udta.subarray(atom.start, atom.end));
     }
   });
-  return unknown;
+  return { tags, unknown };
 }
 
 /** Returns the raw `moov.udta.meta.ilst.cnID` atom bytes (matching AMDL `readMP4CatalogIDAtom`). */
@@ -1170,6 +1184,8 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
   const existingUdtaBox = findChild(origMoov, 8, origMoov.byteLength, "udta");
   const existingUdtaRaw = existingUdtaBox ? origMoov.subarray(existingUdtaBox.start, existingUdtaBox.end) : undefined;
   const deleteSet = new Set((opts.deleteFields ?? []).map((d) => d.toLowerCase()));
+  if (deleteSet.has("disknumber")) deleteSet.add("discnumber");
+  if (deleteSet.has("disktotal")) deleteSet.add("disctotal");
   const deletingCatalogId = deleteSet.has("catalogid") || deleteSet.has("alltags");
   const preservedCnId =
     merge && tags.catalogId === undefined && !deletingCatalogId
@@ -1182,10 +1198,10 @@ export function retagMP4(mp4Bytes: Uint8Array, tags: MP4TrackTags, opts: RetagMP
     // Preserve raw cnID atom bytes verbatim (including explicit 64-bit encodings) across partial updates.
     finalTags.catalogId = undefined;
   }
-  const preservedUnknownAtoms = merge && !deleteSet.has("alltags") && existingUdtaRaw
-    ? readUnknownIlstAtoms(existingUdtaRaw, finalTags, deleteSet)
-    : [];
-  const newUdta = buildUdtaMetaBox(finalTags, existingUdtaRaw, preservedCnId, preservedUnknownAtoms);
+  const extras = merge && !deleteSet.has("alltags") && existingUdtaRaw
+    ? collectIlstExtras(existingUdtaRaw, finalTags, deleteSet)
+    : undefined;
+  const newUdta = buildUdtaMetaBox(extras?.tags ?? finalTags, existingUdtaRaw, preservedCnId, extras?.unknown ?? []);
   const newMoov = replaceMoovUdta(origMoov, newUdta);
 
   // Fast path 1: head-slot in-place rewrite (zero mdat shift, zero stco/co64 modification).

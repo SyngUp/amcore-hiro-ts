@@ -424,7 +424,8 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
     execFileSync("ffmpeg", [
       "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1", "-c:a", "alac",
       "-movflags", "use_metadata_tags", "-metadata", "title=Original",
-      "-metadata", "artist=Artist", "-metadata", "special=custom", path,
+      "-metadata", "artist=Artist", "-metadata", "special=custom",
+      "-metadata", "track=3/12", "-metadata", "disc=1/3", path,
     ]);
     for (const title of ["Changed", "Updated"]) {
       const result = retagMP4(new Uint8Array(readFileSync(path)), { title });
@@ -435,6 +436,16 @@ describe.skipIf(!hasFfmpeg())("AMDL progressive M4A container, sample groups, ed
       expect(info.format.tags).toEqual({ title, artist: "Artist", special: "custom" });
       expect(readMP4Tags(result.data).title).toBe(title);
     }
+    const source = new Uint8Array(readFileSync(path));
+    const edited = retagMP4(source, { trackNumber: 7, discTotal: 4 });
+    expect(readMP4Tags(edited.data)).toMatchObject({ trackNumber: 7, trackTotal: 12, discNumber: 1, discTotal: 4 });
+    const deleted = retagMP4(source, {}, { deleteFields: ["tracktotal", "disknumber"] });
+    expect(readMP4Tags(deleted.data)).toMatchObject({ trackNumber: 3, trackTotal: 0, discNumber: 0, discTotal: 3 });
+    writeFileSync(path, edited.data);
+    const info = JSON.parse(execFileSync("ffprobe", [
+      "-v", "error", "-show_entries", "format_tags=track,disc", "-of", "json", path,
+    ], { encoding: "utf8" }));
+    expect(info.format.tags).toEqual({ track: "7/12", disc: "1/4" });
   });
 
   it("writes canonical 16 KiB faststart free padding, preserves swre & trak/udta/ludt, normalizes headers, and passes ffmpeg/ffprobe", () => {
