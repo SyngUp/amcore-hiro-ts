@@ -127,9 +127,12 @@ function profileHex(profile: bigint): string {
 }
 
 export function stateBodyToAdiStateJSON(state: DecodedStateBody): AdiStateJSON {
-  let option: number | null = null;
+  let option: number | string | null = null;
   if (state.option !== null) {
-    option = state.option <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(state.option) : null;
+    option =
+      state.option <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(state.option)
+        : state.option.toString();
   }
   return {
     profile: profileHex(state.profile),

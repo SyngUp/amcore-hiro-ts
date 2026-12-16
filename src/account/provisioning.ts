@@ -1345,6 +1345,7 @@ export interface ProvisionWindowsOptions {
   hardware?: Uint8Array;
   machineGuid?: string;
   storefront?: string;
+  clock?: AuthoritativeClock;
   nowMs?: number;
   startUrl?: string;
   finishUrl?: string;
@@ -1372,7 +1373,10 @@ export async function provisionWindowsDevice(
   http: HttpClient,
   opts: ProvisionWindowsOptions = {},
 ): Promise<DeviceProfileFile> {
-  const nowSec = opts.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : Math.floor(Date.now() / 1000);
+  const clock = opts.nowMs === undefined ? (opts.clock ?? new AuthoritativeClock()) : null;
+  const formatClientTime = (unixSec: number) =>
+    new Date(unixSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const initialUnixSec = opts.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : clock!.nowSeconds();
   const deviceId = (opts.deviceId ?? randomUUIDUpper()).toUpperCase();
   const localUserHash = (opts.localUserHash ?? toHex(randomBytes(32))).toUpperCase();
   const hardware = opts.hardware ?? sha1(utf8(`hiro:win-hardware:v1:${deviceId}`));
@@ -1391,7 +1395,7 @@ export async function provisionWindowsDevice(
     "X-Apple-I-MD-LU": localUserHash,
     "X-MMe-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iCloud/1)>",
     "X-Apple-Client-App-Name": "Setup",
-    "X-Apple-I-Client-Time": new Date(nowSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    "X-Apple-I-Client-Time": formatClientTime(initialUnixSec),
     "X-Apple-I-TimeZone": "UTC",
     "X-Apple-Locale": "en_US",
   };
@@ -1403,11 +1407,26 @@ export async function provisionWindowsDevice(
       control[k] = v;
     }
   }
+  const hasExplicitClientTime =
+    opts.startHeaders !== undefined &&
+    Object.keys(opts.startHeaders).some((k) => k.toLowerCase() === "x-apple-i-client-time");
+  const syncClock = (url: string, headers: Map<string, string[]>) => {
+    if (clock?.updateFromResponse(url, headers) && !hasExplicitClientTime) {
+      control["X-Apple-I-Client-Time"] = formatClientTime(clock.nowSeconds());
+    }
+  };
   let startUrl = opts.startUrl?.trim() ?? "";
   let finishUrl = opts.finishUrl?.trim() ?? "";
   if (!startUrl || !finishUrl) {
     const lookupReq: HttpRequest = { method: "GET", url: GSA_LOOKUP_URL, headers: control, signal: opts.signal };
-    const lookupResp = await doGsaRequest(http, lookupReq);
+    let lookupResp: HttpResponse;
+    try {
+      lookupResp = await doGsaRequest(http, lookupReq);
+    } catch (err) {
+      const annotated = annotateGsaTlsError(err);
+      throw new Error(`auth: windows GS lookup: ${annotated.message}`, { cause: annotated });
+    }
+    syncClock(lookupResp.url || GSA_LOOKUP_URL, lookupResp.headers);
     if (lookupResp.status !== 200) throw new Error(`auth: windows GS lookup failed (HTTP ${lookupResp.status})`);
     const lookup = decodePlistOrJSON(lookupResp.body);
     const urls = asDict(lookup.urls);
@@ -1418,9 +1437,17 @@ export async function provisionWindowsDevice(
   const parsedStart = validateAppleHttpsUrl(startUrl, "midStartProvisioning");
   const parsedFinish = validateAppleHttpsUrl(finishUrl, "midFinishProvisioning");
   const empty = utf8(plistEncode({ Header: {}, Request: {} }));
-  const startResp = isAppleGsaHost(parsedStart.hostname)
-    ? await doGsaRequest(http, { method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal })
-    : await http.do({ method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal });
+  const startIsGsa = isAppleGsaHost(parsedStart.hostname);
+  let startResp: HttpResponse;
+  try {
+    startResp = startIsGsa
+      ? await doGsaRequest(http, { method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal })
+      : await http.do({ method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal });
+  } catch (err) {
+    const wrapped = startIsGsa ? annotateGsaTlsError(err) : err instanceof Error ? err : new Error(String(err));
+    throw new Error(`auth: windows start provisioning: ${wrapped.message}`, { cause: wrapped });
+  }
+  syncClock(startResp.url || startUrl, startResp.headers);
   if (startResp.status !== 200) throw new Error(`auth: windows start provisioning failed (HTTP ${startResp.status})`);
   const startDoc = decodePlistOrJSON(startResp.body);
   const started = asDict(startDoc.Response) ?? {};
@@ -1429,13 +1456,14 @@ export async function provisionWindowsDevice(
     throw new Error(`auth: windows start provisioning rejected (ec=${String(st.ec)})`);
   }
   const spim = extractBytesField(started, "spim");
+  const sessionUnixSec = opts.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : clock!.nowSeconds();
   const sess = new GrandSlamProvisioningSession(
     spim,
     opts.selectorRandom ?? randomBytes(64),
     hardware,
     entropy,
     opts.nonce ?? randomBytes(16),
-    nowSec,
+    sessionUnixSec,
     { platform: PLATFORM_WINDOWS },
   );
   const finishBody = utf8(
@@ -1444,9 +1472,17 @@ export async function provisionWindowsDevice(
       Request: { cpim: toB64(sess.request()) },
     }),
   );
-  const finishResp = isAppleGsaHost(parsedFinish.hostname)
-    ? await doGsaRequest(http, { method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal })
-    : await http.do({ method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal });
+  const finishIsGsa = isAppleGsaHost(parsedFinish.hostname);
+  let finishResp: HttpResponse;
+  try {
+    finishResp = finishIsGsa
+      ? await doGsaRequest(http, { method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal })
+      : await http.do({ method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal });
+  } catch (err) {
+    const wrapped = finishIsGsa ? annotateGsaTlsError(err) : err instanceof Error ? err : new Error(String(err));
+    throw new Error(`auth: windows finish provisioning: ${wrapped.message}`, { cause: wrapped });
+  }
+  syncClock(finishResp.url || finishUrl, finishResp.headers);
   if (finishResp.status !== 200) throw new Error(`auth: windows finish provisioning failed (HTTP ${finishResp.status})`);
   const finishedDoc = decodePlistOrJSON(finishResp.body);
   const finished = asDict(finishedDoc.Response) ?? {};

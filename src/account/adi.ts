@@ -2,6 +2,7 @@
 import { aesEcbDecrypt, aesEcbEncrypt, SBOX } from "../crypto/aes.js";
 import { fromHex, putU32be, putU64be, toB64, u32be } from "../util/bytes.js";
 import type { AdiStateJSON } from "../store/types.js";
+import { clientEnvironment } from "./profile.js";
 import {
   arithInitial, arithRoundConsts, seedCipher, secondaryCipher, matrixCodecs,
   storeKeyOutputMaps, counterModuli, storeWordMask, encodedKeyOffsets, decodedKeyOffsets,
@@ -181,12 +182,14 @@ export function generateStoreOTP(seed: Uint8Array, counter: number, deviceKey: U
 }
 function profileBigInt(profile: number | string): bigint | null {
   try {
-    if (typeof profile === "string") return BigInt(profile.trim());
-    if (typeof profile === "number" && Number.isFinite(profile)) return BigInt(Math.trunc(profile));
+    let v: bigint;
+    if (typeof profile === "string") v = BigInt(profile.trim());
+    else if (typeof profile === "number" && Number.isFinite(profile)) v = BigInt(Math.trunc(profile));
+    else return null;
+    return v < 0n ? BigInt.asUintN(64, v) : v;
   } catch {
     return null;
   }
-  return null;
 }
 
 export function deviceKeyFromState(state: AdiStateJSON): Uint8Array {
@@ -231,4 +234,37 @@ export function otpHeaderFromState(state: AdiStateJSON, unixSeconds: number): st
 }
 export function machineIDHeaderFromState(state: AdiStateJSON): string {
   return toB64(fromHex(state.profile_data));
+}
+
+/** Build GrandSlam anisette headers (`X-Apple-I-MD*`) for a GrandSlam ADI device profile (Hiro DeviceProfile.anisette_headers). */
+export function anisetteHeadersFromProfile(
+  profile: DeviceProfileJSON,
+  unixSeconds = Math.floor(Date.now() / 1000),
+): Record<string, string> {
+  const prof = profileBigInt(profile.state.profile);
+  const secondaryLen = fromHex(profile.state.secondary).length;
+  const isGrandSlam =
+    prof === 0xfffffffffffffffen ||
+    (prof !== 0xffffffffffffffffn && [208, 384, 400].includes(secondaryLen));
+  if (!isGrandSlam) {
+    throw new Error("auth: anisetteHeadersFromProfile requires a GrandSlam ADI profile");
+  }
+  const inferredPlatform =
+    profile.platform_name ||
+    (secondaryLen === 208 ? "windows" : secondaryLen === 384 ? "android" : "mac");
+  const env = clientEnvironment(inferredPlatform);
+  const headers: Record<string, string> = {
+    "X-Apple-I-MD": otpHeaderFromState(profile.state, unixSeconds),
+    "X-Apple-I-MD-M": machineIDHeaderFromState(profile.state),
+    "X-Apple-I-Client-Time": new Date(Math.floor(unixSeconds) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    "X-Apple-I-TimeZone": "UTC",
+    "X-Apple-Locale": "en_US",
+    "X-MMe-Client-Info": env.clientInfo,
+    "X-Apple-Client-App-Name": env.appName,
+    "User-Agent": env.userAgent,
+  };
+  if (profile.routing_info) headers["X-Apple-I-MD-RINFO"] = profile.routing_info;
+  if (profile.device_id) headers["X-Mme-Device-Id"] = profile.device_id;
+  if (profile.local_user_hash) headers["X-Apple-I-MD-LU"] = profile.local_user_hash;
+  return headers;
 }

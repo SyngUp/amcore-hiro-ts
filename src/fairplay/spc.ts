@@ -13,7 +13,7 @@ import {
 } from "./primitives.js";
 import { TAG_R1, unwrapCkcMessage } from "./ckc.js";
 import { selectLeafCertSync } from "./device-auth.js";
-import { parseTllvStream } from "./options.js";
+import { parseTllvStream, windowsV3VideoOptions } from "./options.js";
 
 interface TLV {
   tag: number;
@@ -488,6 +488,7 @@ export async function buildSPCv3(
   };
 }> {
   const leaf = await selectLeafCert(certBundle);
+  const effectiveOptions = tllvOptions ?? windowsV3VideoOptions();
   const r2 = rand(21);
   const skr = buildSessionKeyR1(r2, rand);
   const spck = opts.masterKey ?? rand(16);
@@ -500,11 +501,12 @@ export async function buildSPCv3(
     skr.integrity,
     leaf.sha1,
     undefined,
-    tllvOptions,
+    effectiveOptions,
   );
   const c = await buildSpcV3Container(t.stream, certBundle, {
     masterKey: spck,
     protocolVersionUuid: opts.protocolVersionUuid,
+    rand,
   });
   return {
     data: c.data,

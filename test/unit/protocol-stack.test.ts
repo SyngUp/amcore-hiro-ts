@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import * as cryptoMod from "../../src/crypto/index.js";
 import * as fp from "../../src/fairplay/index.js";
 import * as acc from "../../src/account/index.js";
+import * as util from "../../src/util/index.js";
+import type { HttpClient, HttpRequest, HttpResponse } from "../../src/net/http.js";
 
 const V = {
   "cmac": [
@@ -254,6 +256,8 @@ const V = {
 const hb = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 const bundle = new Uint8Array(readFileSync(new URL("../fixtures/protocol_bundle.der", import.meta.url)));
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const EXTRA: any = JSON.parse(readFileSync(new URL("../fixtures/protocol_stack_extra.json", import.meta.url), "utf8"));
 
 describe("protocol stack (Kotone/Hiro parity vectors)", () => {
   it("AES-128-CMAC matches cryptography CMAC vectors", () => {
@@ -385,5 +389,331 @@ describe("protocol stack (Kotone/Hiro parity vectors)", () => {
     expect(sess.guid).toBe("G1");
     expect(sess.subscriptionStatus).toEqual({ isSubscribed: true });
     expect(acc.classifyGuidShape("00112233445566778899AABBCCDDEEFF0011" + "." + "0".repeat(14) + "." + "1".repeat(14) + "." + "2".repeat(14) + "." + "3".repeat(14) + "." + "4".repeat(14))).toBe("wrapper-111");
+    expect(acc.NON_EXPIRED_SERVICE_CODES.has("3076")).toBe(true);
+  });
+
+  it("kbsync decryptKbsync, 6B/18B hardware, 64-bit DSID, paddedInteger, and MAC failure", () => {
+    const dec = acc.kbsync.decryptKbsync(hb(V.kbsync.pkt), V.kbsync.dsid, hb(V.kbsync.hardware));
+    expect(hex(dec.header)).toBe(V.kbsync.dec.header);
+    expect(hex(dec.context)).toBe(V.kbsync.dec.context);
+    expect(hex(dec.innerKey)).toBe(V.kbsync.dec.inner_key);
+    expect(hex(dec.macKey)).toBe(V.kbsync.dec.mac_key);
+    expect(dec.recordLength).toBe(V.kbsync.dec.record_length);
+    expect(dec.magicHi).toBe(V.kbsync.dec.magic_hi);
+    expect(dec.field42).toBe(V.kbsync.dec.field_42);
+    expect(dec.tlvTag).toBe(V.kbsync.dec.tlv_tag);
+    expect(dec.tlvLen).toBe(V.kbsync.dec.tlv_len);
+    expect(dec.txType).toBe(V.kbsync.dec.tx_type);
+    expect(dec.subLen).toBe(V.kbsync.dec.sub_len);
+    expect(dec.subVersion).toBe(V.kbsync.dec.sub_version);
+    expect(dec.padded1Val).toBe(V.kbsync.dec.padded_1_val);
+    expect(dec.padded1Rand).toBe(V.kbsync.dec.padded_1_rand);
+    expect(dec.fixedMagic).toBe(V.kbsync.dec.fixed_magic);
+    expect(dec.padded52Val).toBe(V.kbsync.dec.padded_52_val);
+    expect(dec.padded52Rand).toBe(V.kbsync.dec.padded_52_rand);
+    expect(dec.nonce31).toBe(V.kbsync.dec.nonce31);
+    expect(hex(dec.payload48)).toBe(V.kbsync.dec.payload48);
+    expect(hex(dec.trailer16)).toBe(V.kbsync.dec.trailer16);
+    expect(hex(dec.padding19)).toBe(V.kbsync.dec.padding19);
+    expect(hex(dec.plaintext128)).toBe(V.kbsync.dec.plaintext128);
+
+    const bad = hb(V.kbsync.pkt);
+    bad[bad.length - 1] = bad[bad.length - 1]! ^ 0x01;
+    expect(acc.kbsync.verifyKbsync(bad, V.kbsync.dsid, hb(V.kbsync.hardware))).toBe(false);
+    expect(() => acc.kbsync.decryptKbsync(bad, V.kbsync.dsid, hb(V.kbsync.hardware))).toThrow(/HMAC-SHA1/);
+
+    for (const c of EXTRA.kbsync_extra) {
+      const dsid = BigInt(c.dsid);
+      const hw = hb(c.hw);
+      const pkt = acc.kbsync.generateKbsync(dsid, hw, {
+        context: hb(c.ctx),
+        txType: 2,
+        rand1: 0x111111,
+        rand52: 0x222222,
+        nonce31: 0x333333,
+        payload48: hb(c.p48),
+        trailer16: hb(c.t16),
+      });
+      expect(hex(pkt)).toBe(c.pkt);
+      expect(acc.kbsync.verifyKbsync(pkt, dsid, hw)).toBe(true);
+      expect(acc.kbsync.decryptKbsync(pkt, dsid, hw).txType).toBe(2);
+    }
+
+    for (const val of [0, 1, 52, (1 << 27) - 1]) {
+      const w = acc.kbsync.paddedInteger(val, 0x1234567);
+      const [dv] = acc.kbsync.decodePaddedInteger(w);
+      expect(dv).toBe(val);
+    }
+    expect(() => acc.kbsync.paddedInteger(1 << 27, 0)).toThrow(/27 bits/);
+  });
+
+  it("GrandSlamProvisioningSession round-trips Mac, Windows, and Android platforms", () => {
+    const spim = hb(EXTRA.gsa_spim);
+    for (const c of EXTRA.gsa_cases) {
+      const sess = new acc.GrandSlamProvisioningSession(
+        spim,
+        hb(c.sel),
+        hb(c.hw),
+        {
+          sessionRandom: hb(c.sr),
+          firstNonce: hb(c.fn),
+          secondNonce: hb(c.sn),
+          padding: hb(c.pd),
+        },
+        hb(c.nonce),
+        1796534400,
+        { platform: c.plat },
+      );
+      expect(hex(sess.request())).toBe(c.req);
+      const state = sess.finish(hb(c.ptm), hb(c.tk));
+      expect(state.profile).toBe(acc.PROFILE_GRANDSLAM);
+      expect(state.profile_data).toBe(c.profile_data);
+      expect(state.secondary).toBe(c.secondary);
+      expect(state.encrypted_seed).toBe(c.encrypted_seed);
+
+      const badPtm = hb(c.ptm);
+      badPtm[badPtm.length - 10] = badPtm[badPtm.length - 10]! ^ 0xff;
+      expect(() => sess.finish(badPtm, hb(c.tk))).toThrow(/authentication/);
+    }
+    const badSpim = spim.slice();
+    badSpim[330] = badSpim[330]! ^ 0x80;
+    expect(
+      () =>
+        new acc.GrandSlamProvisioningSession(
+          badSpim,
+          hb(EXTRA.gsa_cases[0].sel),
+          hb(EXTRA.gsa_cases[0].hw),
+          {
+            sessionRandom: hb(EXTRA.gsa_cases[0].sr),
+            firstNonce: hb(EXTRA.gsa_cases[0].fn),
+            secondNonce: hb(EXTRA.gsa_cases[0].sn),
+            padding: hb(EXTRA.gsa_cases[0].pd),
+          },
+          hb(EXTRA.gsa_cases[0].nonce),
+          1796534400,
+          { platform: acc.PLATFORM_WINDOWS },
+        ),
+    ).toThrow(/SPIM/);
+  });
+
+  it("provisionWindowsDevice syncs AuthoritativeClock and completes Windows GSA exchange", async () => {
+    const winCase = EXTRA.gsa_cases.find((c: { plat: number }) => c.plat === acc.PLATFORM_WINDOWS);
+    const seenClientTimes: string[] = [];
+    const targetEpochSec = 1796534400;
+    const appleDateHeader = new Date(targetEpochSec * 1000).toUTCString();
+    // Pre-skew clock offset so initial lookup sends a skewed timestamp, then Apple's authoritative Date syncs it.
+    const clock = new acc.AuthoritativeClock();
+    clock.offsetSeconds = targetEpochSec - Math.floor(Date.now() / 1000) - 3600;
+    const hdrMap = () => new Map<string, string[]>([["date", [appleDateHeader]]]);
+    const mockHttp: HttpClient = {
+      async do(req: HttpRequest): Promise<HttpResponse> {
+        if (req.headers?.["X-Apple-I-Client-Time"]) {
+          seenClientTimes.push(req.headers["X-Apple-I-Client-Time"]);
+        }
+        if (req.url === acc.GSA_LOOKUP_URL) {
+          return {
+            status: 200,
+            url: req.url,
+            via: "direct",
+            headers: hdrMap(),
+            body: util.utf8(
+              util.plistEncode({
+                urls: {
+                  midStartProvisioning: "https://gsa.apple.com/grandslam/GsService2/start",
+                  midFinishProvisioning: "https://gsa.apple.com/grandslam/GsService2/finish",
+                },
+              }),
+            ),
+          };
+        }
+        if (req.url.endsWith("/start")) {
+          return {
+            status: 200,
+            url: req.url,
+            via: "direct",
+            headers: hdrMap(),
+            body: util.utf8(
+              util.plistEncode({
+                Response: {
+                  Status: { ec: 0 },
+                  spim: util.toB64(hb(EXTRA.gsa_spim)),
+                },
+              }),
+            ),
+          };
+        }
+        if (req.url.endsWith("/finish")) {
+          const doc = util.plistDecodeDict(req.body!);
+          const cpimB64 = (doc.Request as Record<string, unknown>).cpim as string;
+          expect(hex(util.fromB64(cpimB64))).toBe(winCase.req);
+          return {
+            status: 200,
+            url: req.url,
+            via: "direct",
+            headers: hdrMap(),
+            body: util.utf8(
+              util.plistEncode({
+                Response: {
+                  Status: { ec: 0 },
+                  tk: util.toB64(hb(winCase.tk)),
+                  ptm: util.toB64(hb(winCase.ptm)),
+                  "X-Apple-I-MD-RINFO": "17106176",
+                },
+              }),
+            ),
+          };
+        }
+        throw new Error(`unexpected URL: ${req.url}`);
+      },
+    };
+    const profile = await acc.provisionWindowsDevice(mockHttp, {
+      deviceId: "12345678-1234-4abc-8def-000000000002",
+      localUserHash: "BB".repeat(32),
+      hardware: hb(winCase.hw),
+      selectorRandom: hb(winCase.sel),
+      nonce: hb(winCase.nonce),
+      entropy: {
+        sessionRandom: hb(winCase.sr),
+        firstNonce: hb(winCase.fn),
+        secondNonce: hb(winCase.sn),
+        padding: hb(winCase.pd),
+      },
+      clock,
+    });
+    expect(profile.platform_name).toBe("windows");
+    expect(profile.routing_info).toBe("17106176");
+    expect(profile.state.profile).toBe(acc.PROFILE_GRANDSLAM);
+    expect(profile.state.secondary).toBe(winCase.secondary);
+    const expectedIso = new Date(targetEpochSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    expect(seenClientTimes[0]).not.toBe(expectedIso);
+    expect(Math.abs(Date.parse(seenClientTimes[1]!) - Date.parse(seenClientTimes[0]!) - 3600_000)).toBeLessThan(5_000);
+    expect(seenClientTimes[1]).toBe(expectedIso);
+    expect(seenClientTimes[2]).toBe(expectedIso);
+
+    const tlsFailHttp: HttpClient = {
+      async do(): Promise<HttpResponse> {
+        throw new Error("unable to verify the first certificate");
+      },
+    };
+    await expect(acc.provisionWindowsDevice(tlsFailHttp)).rejects.toThrow(/Apple GSA private root CA/);
+  });
+
+  it("bound state-file / state-import round-trips and preserves 64-bit option values", () => {
+    const c = EXTRA.state_import_case;
+    const loaded = acc.loadStateDirectoryFromBytes(JSON.stringify(c.ident), hb(c.blob), { name: c.name });
+    expect(loaded.identity.guid).toBe(c.expected_guid);
+    expect(hex(loaded.state.secondary)).toBe(c.expected_secondary);
+    expect(loaded.state.option?.toString()).toBe(c.expected_option_str);
+    const prof = acc.profileFromStoreIdentity(loaded.identity, loaded.state, "143462-1,31");
+    expect(prof.platform_name).toBe("windows");
+    expect(prof.state.option).toBe(c.expected_option_str);
+
+    const tampered = hb(c.blob);
+    tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0x01;
+    expect(() =>
+      acc.loadStateDirectoryFromBytes(JSON.stringify(c.ident), tampered, { name: c.name }),
+    ).toThrow(/authentication failed/);
+  });
+
+  it("ADI deviceKeyFromState, otpHeaderFromState, and anisetteHeadersFromProfile match Hiro across all 4 profiles", () => {
+    const a = EXTRA.adi_profiles_full;
+    const mkState = (profile: string, secondary: string) => ({
+      profile,
+      profile_data: a.pd60,
+      secondary,
+      encrypted_seed: a.enc_seed,
+      extra_data: "00".repeat(8),
+    });
+    const stWin = mkState(acc.PROFILE_GRANDSLAM, a.s_win);
+    const stMac = mkState(acc.PROFILE_GRANDSLAM, a.s_mac);
+    const stAnd = mkState(acc.PROFILE_GRANDSLAM, a.s_and);
+    const stSto = mkState(acc.PROFILE_STORE, a.s_sto);
+
+    expect(hex(acc.deviceKeyFromState(stWin))).toBe(a.dk_win);
+    expect(hex(acc.deviceKeyFromState(stMac))).toBe(a.dk_mac);
+    expect(hex(acc.deviceKeyFromState(stAnd))).toBe(a.dk_and);
+    expect(hex(acc.deviceKeyFromState(stSto))).toBe(a.dk_sto);
+
+    expect(acc.otpHeaderFromState(stWin, a.ts)).toBe(a.hdr_win);
+    expect(acc.otpHeaderFromState(stMac, a.ts)).toBe(a.hdr_mac);
+    expect(acc.otpHeaderFromState(stAnd, a.ts)).toBe(a.hdr_and);
+    expect(acc.otpHeaderFromState(stSto, a.ts)).toBe(a.hdr_sto);
+
+    const anisette = acc.anisetteHeadersFromProfile(
+      {
+        android_id: "",
+        guid: "WIN-GUID",
+        store_guid: "",
+        device_id: "DEV-WIN",
+        storefront: "143462-1,31",
+        local_user_hash: "LU-WIN",
+        routing_info: "17106176",
+        platform_name: "windows",
+        state: stWin,
+      },
+      a.ts,
+    );
+    expect(anisette).toEqual(a.anisette_win);
+    expect(() => acc.anisetteHeadersFromProfile({ state: stSto }, a.ts)).toThrow(/GrandSlam/);
+  });
+
+  it("MovieIdGenerator, verifySessionKeyR1, deriveHuFromConfig, transformTllvStream, and buildSPCv3 defaults match Kotone", async () => {
+    const gen = new fp.MovieIdGenerator({ seed: EXTRA.movieid.seed });
+    for (const t of EXTRA.movieid.traces) {
+      const got = gen.nextMovieIdWithTrace();
+      expect(got.movieId.toString()).toBe(t.id);
+      expect(got.movieIdHex).toBe(t.hex);
+      expect(got.twists).toBe(t.twists);
+      expect(got.mtiAfter).toBe(t.mti);
+      expect(fp.isValidMovieId(got.movieId)).toBe(true);
+    }
+    expect(fp.isValidMovieId(0x0102030005060708n)).toBe(false);
+    expect(
+      fp.mixEntropySeed([0x11223344, 0x55667788, 0x99aabbcc], [[1796534400, 123456], [1796534400, 654321]]),
+    ).toBe(EXTRA.movieid.mix_seed);
+
+    const sk = EXTRA.session_key;
+    const ver = fp.verifySessionKeyR1(hb(sk.r2), hb(sk.skr1), hb(sk.integ));
+    expect(ver.valid).toBe(true);
+    expect(ver.daskHex).toBe(sk.dask);
+    expect(ver.skHex).toBe(sk.sk);
+    expect(ver.huHex).toBe(sk.hu);
+    expect(ver.r1Hex).toBe(sk.r1);
+    const badInteg = hb(sk.integ);
+    badInteg[0] = badInteg[0]! ^ 0xff;
+    expect(fp.verifySessionKeyR1(hb(sk.r2), hb(sk.skr1), badInteg).valid).toBe(false);
+    expect(hex(fp.deriveHuFromConfig("0xabcdef0123456789"))).toBe(sk.hu_cfg);
+
+    // buildSPCv3 with omitted tllvOptions must default to Windows v3 video options (not Android v1 baseline).
+    let s = 0x13572468;
+    const seqRand = (n: number) => {
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        out[i] = (s >>> 24) & 0xff;
+      }
+      return out;
+    };
+    const v3Default = await fp.buildSPCv3(bundle, "skd://12345", 12345n, seqRand);
+    const inspected = fp.inspectSpc(v3Default.data, { expectedCertDer: bundle, spck: v3Default.materials.spck });
+    expect(inspected.valid).toBe(true);
+    expect(inspected.decrypted).toBe(true);
+    const tllvs = inspected.tllvs as fp.TllvBlockSummary[];
+    const byTag = new Map(tllvs.map((b) => [b.tag, b.value]));
+    expect(util.u32be(byTag.get(fp.Tag.ProtocolVersionUsed)!, 0)).toBe(2);
+    expect(util.u64be(byTag.get(fp.Tag.SecurityLevelReport)!, 8)).toBe(fp.SECURITY_LEVEL_MAIN);
+    expect(util.u64be(byTag.get(fp.Tag.DeviceInfo)!, 0)).toBe(fp.DEVICE_TYPE_WINDOWS);
+    expect(byTag.has(fp.Tag.SupportedKeyFormats)).toBe(true);
+    expect(byTag.has(fp.Tag.WindowsExtFlags)).toBe(true);
+
+    // transformTllvStream rewrites an existing stream with macOS options cleanly.
+    const parsedV3 = fp.parseSpcV3Container(v3Default.data, { expectedCertDer: bundle, masterKey: v3Default.materials.spck });
+    const rewritten = fp.transformTllvStream(parsedV3.plaintextTllv!, {
+      options: fp.macosV3VideoOptions({ kextDenyListVersion: 7 }),
+      rand: seqRand,
+    });
+    const rewrittenByTag = new Map(fp.parseTllvStream(rewritten).map((b) => [b.tag, b.value]));
+    expect(util.u64be(rewrittenByTag.get(fp.Tag.DeviceInfo)!, 0)).toBe(fp.DEVICE_TYPE_MAC);
+    expect(util.u32be(rewrittenByTag.get(fp.Tag.KextDenyList)!, 0)).toBe(7);
   });
 });

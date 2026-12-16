@@ -1,13 +1,11 @@
 // Pure-TS port of Hiro@e3e24da hiro/session.py pure serialization/sanitization helpers.
+import { NON_EXPIRED_SERVICE_CODES, SESSION_EXPIRED_CODES } from "./session-status.js";
 
+export { NON_EXPIRED_SERVICE_CODES, SESSION_EXPIRED_CODES };
 export const DEFAULT_SESSION_FILENAME = "session.json";
 export const DEFAULT_COOKIE_DOMAIN = ".apple.com";
 export const DEFAULT_RUN_STOREFRONT = "143441";
 export const DEFAULT_RUN_AGENT = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)";
-export const SESSION_EXPIRED_CODES = new Set([
-  "2002", "2019", "2034", "2042", "2059", "5000", "5002", "9006", "9610", "-5000", "401",
-]);
-export const NON_EXPIRED_SERVICE_CODES = new Set(["3058", "-29004", "-22947", "5113", "3077", "3046"]);
 export const PLAYBACK_AUTH_CODES = new Set(["5113", "3077", "3046", "3006"]);
 
 export const RELOGIN_GUIDANCE =
