@@ -338,6 +338,19 @@ export interface SessionKeyParts {
   dask: Uint8Array;
 }
 
+export function deriveHuFromConfig(
+  configHex?: string | null,
+  serialBytes?: Uint8Array,
+): Uint8Array {
+  if (serialBytes) return sha1(serialBytes);
+  if (configHex) {
+    let cleaned = configHex.trim().toLowerCase();
+    if (cleaned.startsWith("0x")) cleaned = cleaned.slice(2);
+    return sha1(utf8(cleaned.toUpperCase()));
+  }
+  return sha1(utf8("0123456789ABCDEF"));
+}
+
 export function buildSessionKeyR1(r2: Uint8Array, rand: RandomSource = cryptoRandom): SessionKeyParts {
   const sk = rand(16);
   const hu = sha1(utf8("0123456789ABCDEF"));
@@ -348,6 +361,45 @@ export function buildSessionKeyR1(r2: Uint8Array, rand: RandomSource = cryptoRan
   const pt96 = concat(sk, hu, r1, integrity);
   const ct96 = aesCbcEncrypt(dask, iv, pt96);
   return { sk, hu, r1, integrity, sessionKeyR1: concat(iv, ct96), dask };
+}
+
+export interface VerifySessionKeyR1Result {
+  valid: boolean;
+  daskHex: string;
+  skHex: string;
+  huHex: string;
+  r1Hex: string;
+  integrityDecryptedHex: string;
+}
+
+export function verifySessionKeyR1(
+  r2: Uint8Array,
+  sessionKeyR1: Uint8Array,
+  integrity: Uint8Array,
+): VerifySessionKeyR1Result {
+  if (sessionKeyR1.length !== 112) {
+    throw new Error(`SessionKeyR1 must be 112 bytes, got ${sessionKeyR1.length}`);
+  }
+  if (integrity.length !== 16) {
+    throw new Error(`SessionKeyR1Integrity must be 16 bytes, got ${integrity.length}`);
+  }
+  const dask = dFunc(r2);
+  const iv = sessionKeyR1.slice(0, 16);
+  const ct = sessionKeyR1.slice(16, 112);
+  const pt = aesCbcDecrypt(dask, iv, ct);
+  const hex = (b: Uint8Array) => {
+    let out = "";
+    for (const v of b) out += v.toString(16).padStart(2, "0");
+    return out;
+  };
+  return {
+    valid: equal(pt.subarray(80, 96), integrity),
+    daskHex: hex(dask),
+    skHex: hex(pt.subarray(0, 16)),
+    huHex: hex(pt.subarray(16, 36)),
+    r1Hex: hex(pt.subarray(36, 80)),
+    integrityDecryptedHex: hex(pt.subarray(80, 96)),
+  };
 }
 
 // TLLV tags.
@@ -371,7 +423,16 @@ export const Tag = {
   SessionKeyR1Integrity: 0xB349D4809E910687n,
   SessionKeyR1: 0x3D1A10B8BFFAC2ECn,
   R2: 0x71B5595AC1521133n,
-  SupportedKeyFormats: 0x8D8E84FA5CC35EB7n,
+  SupportedKeyFormats: 0x8D8E84FA6CC35EB7n,
+  KextDenyList: 0x70ECA6573388E329n,
+  DeviceIdentity: 0x94C17CD676C69B59n,
+  SessionKeyR1V3: 0x697AF6213858562Fn,
+  R2V3: 0xDB30B89DCB5834B3n,
+  WindowsExtContext: 0xC7C67FDBAF10FB7En,
+  WindowsExtFlags: 0xCDE1413EB749A58Cn,
+  MacosPlatformExt: 0x44D4A37A8E2A749En,
+  AppleSiliconAttestation: 0x43EFAE046D5449A5n,
+  AppleSiliconChipId: 0x756440E240499F70n,
 } as const;
 const baseSemanticTags: readonly bigint[] = [
   Tag.SecurityLevelReport,
@@ -400,10 +461,40 @@ export interface SpcTllvOptions {
   protocolVersionUsed?: number;
   protocolVersionsSupported?: number[];
   capabilities?: bigint;
+  capabilitiesHigh?: bigint;
   securityLevel?: bigint;
+  securityLevelKdl?: number;
   deviceType?: bigint;
+  deviceOsVersion?: number;
+  deviceClass?: number;
   streamingIndicator?: bigint;
   supportedKeyFormats?: bigint[];
+  kextDenyListVersion?: number;
+  windowsExtFlags?: number;
+  windowsExtContext?: Uint8Array;
+  extDeviceAuth?: Uint8Array;
+  deviceIdentity?: Uint8Array;
+  r2V3?: Uint8Array;
+  skR1V3?: Uint8Array;
+  macosPlatformExt?: Uint8Array;
+  appleSiliconAttestation?: Uint8Array;
+  appleSiliconChipId?: Uint8Array;
+}
+
+export const WINDOWS_EXT_CONTEXT_MAGIC = 0x87E5AC08;
+
+export function encodeWindowsExtContextValue(
+  valueU64: bigint | number,
+  opts: { magic?: number; reserved?: number; trailing?: Uint8Array } = {},
+): Uint8Array {
+  const tail = opts.trailing ?? new Uint8Array(0);
+  const out = new Uint8Array(20 + tail.length);
+  putU32be(out, 0, (opts.magic ?? WINDOWS_EXT_CONTEXT_MAGIC) >>> 0);
+  putU32be(out, 4, (opts.reserved ?? 0) >>> 0);
+  putU64be(out, 8, BigInt(valueU64));
+  putU32be(out, 16, tail.length >>> 0);
+  out.set(tail, 20);
+  return out;
 }
 const align16Min = (n: number) => n === 0 ? 16 : (n + 15) & ~15;
 
@@ -512,6 +603,9 @@ export function buildTLLVStream(
   if (tllvOptions?.securityLevel !== undefined) {
     putU64be(secLevelBuf, 8, tllvOptions.securityLevel);
   }
+  if (tllvOptions?.securityLevelKdl !== undefined) {
+    putU32be(secLevelBuf, 16, tllvOptions.securityLevelKdl >>> 0);
+  }
   const protoUsed = u32b(tllvOptions?.protocolVersionUsed ?? 1);
   const protoSupported =
     tllvOptions?.protocolVersionsSupported && tllvOptions.protocolVersionsSupported.length > 0
@@ -520,14 +614,19 @@ export function buildTLLVStream(
   const streamingInd =
     tllvOptions?.streamingIndicator !== undefined ? u64b(tllvOptions.streamingIndicator) : rand(8);
   const clientCaps =
-    tllvOptions?.capabilities !== undefined
-      ? concat(u64b(0), u64b(tllvOptions.capabilities))
+    tllvOptions?.capabilities !== undefined || tllvOptions?.capabilitiesHigh !== undefined
+      ? concat(u64b(tllvOptions.capabilitiesHigh ?? 0n), u64b(tllvOptions.capabilities ?? 0x5fn))
       : constClientCapabilities();
   const devInfo =
     tllvOptions?.deviceType !== undefined
-      ? concat(u64b(0x61F568A4799CEF9Bn), u64b(tllvOptions.deviceType))
+      ? concat(
+          u64b(tllvOptions.deviceType),
+          u32b(tllvOptions.deviceOsVersion ?? 0),
+          u32b(tllvOptions.deviceClass ?? 1),
+        )
       : constDeviceInfo();
 
+  const extDeviceAuthValue = tllvOptions?.extDeviceAuth ?? extAuthBlock;
   const values = new Map<bigint, Uint8Array>([
     [Tag.SecurityLevelReport, secLevelBuf],
     [Tag.AntiReplaySeed, antiReplay],
@@ -536,7 +635,7 @@ export function buildTLLVStream(
     [Tag.ProtocolVersionUsed, protoUsed],
     [Tag.ProtocolVersionsSupported, protoSupported],
     [Tag.ExtClientVersion, constExtClientVersion()],
-    [Tag.ExtDeviceAuthBlock, extAuthBlock],
+    [Tag.ExtDeviceAuthBlock, extDeviceAuthValue],
     [Tag.ReturnRequest, concat(...rrValParts)],
     [Tag.StreamingIndicator, streamingInd],
     [Tag.ExtBuildCapability, constExtBuildCapability()],
@@ -549,14 +648,74 @@ export function buildTLLVStream(
     [Tag.SessionKeyR1, skr1],
     [Tag.R2, r2],
   ]);
+  const insertions = new Map<bigint, Uint8Array[]>();
+  const insertAfter = (anchor: bigint, tag: bigint, value: Uint8Array) => {
+    const list = insertions.get(anchor) ?? [];
+    list.push(packTLLV(tag, value, rand));
+    insertions.set(anchor, list);
+  };
+  if (tllvOptions?.supportedKeyFormats && tllvOptions.supportedKeyFormats.length > 0) {
+    const formats = tllvOptions.supportedKeyFormats;
+    insertAfter(
+      Tag.SecurityLevelReport,
+      Tag.SupportedKeyFormats,
+      concat(
+        u32b(1),
+        u32b(0),
+        u32b(formats.length),
+        ...formats.map(u64b),
+      ),
+    );
+  }
+  if (tllvOptions?.windowsExtContext) {
+    if (tllvOptions.windowsExtContext.length === 0) throw new Error("windows_ext_context must not be empty");
+    insertAfter(Tag.OfflineSync, Tag.WindowsExtContext, tllvOptions.windowsExtContext);
+  }
+  if (tllvOptions?.deviceIdentity) {
+    if (tllvOptions.deviceIdentity.length === 0) throw new Error("device_identity must not be empty");
+    insertAfter(Tag.DeviceInfo, Tag.DeviceIdentity, tllvOptions.deviceIdentity);
+  }
+  if (tllvOptions?.kextDenyListVersion !== undefined) {
+    insertAfter(Tag.DeviceInfo, Tag.KextDenyList, u32b(tllvOptions.kextDenyListVersion));
+  }
+  if (tllvOptions?.windowsExtFlags !== undefined) {
+    insertAfter(Tag.DeviceInfo, Tag.WindowsExtFlags, u32b(tllvOptions.windowsExtFlags));
+  }
+  if (tllvOptions?.macosPlatformExt) {
+    if (tllvOptions.macosPlatformExt.length !== 8) throw new Error("macos_platform_ext must be 8 bytes");
+    insertAfter(Tag.DeviceInfo, Tag.MacosPlatformExt, tllvOptions.macosPlatformExt);
+  }
+  if (tllvOptions?.appleSiliconAttestation) {
+    if (tllvOptions.appleSiliconAttestation.length === 0) {
+      throw new Error("apple_silicon_attestation must not be empty");
+    }
+    insertAfter(Tag.DeviceInfo, Tag.AppleSiliconAttestation, tllvOptions.appleSiliconAttestation);
+  }
+  if (tllvOptions?.appleSiliconChipId) {
+    if (tllvOptions.appleSiliconChipId.length !== 28) {
+      throw new Error("apple_silicon_chip_id must be 28 bytes");
+    }
+    insertAfter(Tag.DeviceInfo, Tag.AppleSiliconChipId, tllvOptions.appleSiliconChipId);
+  }
+  if (tllvOptions?.r2V3) {
+    if (tllvOptions.r2V3.length < 1 || tllvOptions.r2V3.length > 64) {
+      throw new Error("r2_v3 length must be between 1 and 64 bytes");
+    }
+    insertAfter(Tag.R2, Tag.R2V3, tllvOptions.r2V3);
+  }
+  if (tllvOptions?.skR1V3) {
+    if (tllvOptions.skR1V3.length < 1 || tllvOptions.skR1V3.length > 256) {
+      throw new Error("sk_r1_v3 length must be between 1 and 256 bytes");
+    }
+    insertAfter(Tag.R2, Tag.SessionKeyR1V3, tllvOptions.skR1V3);
+  }
   const out: Uint8Array[] = [];
   baseSemanticTags.forEach((tag, idx) => {
     if (idx === 8) out.push(...gapBlocks);
     out.push(packTLLV(tag, values.get(tag)!, rand));
+    const ins = insertions.get(tag);
+    if (ins) out.push(...ins);
   });
-  if (tllvOptions?.supportedKeyFormats && tllvOptions.supportedKeyFormats.length > 0) {
-    out.push(packTLLV(Tag.SupportedKeyFormats, concat(...tllvOptions.supportedKeyFormats.map(u64b)), rand));
-  }
   const stream = concat(...out);
   if (stream.length % 16) throw new Error("internal TLLV alignment error");
   return { stream, antiReplaySeed: antiReplay };

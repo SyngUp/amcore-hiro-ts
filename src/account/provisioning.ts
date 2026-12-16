@@ -18,6 +18,7 @@ import { cryptoRandom as randomBytes } from "../util/rng.js";
 import { AuthoritativeClock } from "./clock.js";
 import { adiParamEndData, adiParamRequestData } from "./auth-tables.generated.js";
 import { adjustHardwareMixer, adjustHardwareSeed, provRotl8 } from "./provisioning-adjust.generated.js";
+import { windowsMachineGuid } from "./adi-profiles.js";
 
 export const GSA_LOOKUP_URL = "https://gsa.apple.com/grandslam/GsService2/lookup";
 export const STORE_BAG_URL = "https://init.itunes.apple.com/bag.xml?ix=6";
@@ -139,7 +140,18 @@ const PROV_STATE_SIZE = 384;
 const PROV_STORE_PKT_LEN = 260;
 const PROV_CHALLENGE_MIN = 324;
 const PROV_PTM_MARKER = 0xed9281d8;
-const PROFILE_STORE = "0xffffffffffffffff";
+export const PROFILE_STORE = "0xffffffffffffffff";
+export const PROFILE_GRANDSLAM = "0xfffffffffffffffe";
+export const GSA_PACKET_LEN = 276;
+export const PLATFORM_MAC = 1;
+export const PLATFORM_WINDOWS = 2;
+export const PLATFORM_ANDROID = 4;
+export const SUPPORTED_GSA_PLATFORMS = [PLATFORM_MAC, PLATFORM_WINDOWS, PLATFORM_ANDROID] as const;
+const GSA_SECONDARY_SIZES: Record<number, number> = {
+  [PLATFORM_MAC]: 400,
+  [PLATFORM_WINDOWS]: 208,
+  [PLATFORM_ANDROID]: 384,
+};
 
 export interface BodyEntropy {
   sessionRandom: Uint8Array; // 32B
@@ -148,37 +160,37 @@ export interface BodyEntropy {
   padding: Uint8Array; // 12B
 }
 
-interface ProvMatrixColumn {
+export interface ProvMatrixColumn {
   sourceByte: number;
   rowMask: number;
   columnMap: Uint8Array; // 8B
 }
 
-interface ProvMatrixCodec {
+export interface ProvMatrixCodec {
   offset: number;
   basisOffset: Uint8Array; // 8B
   columns: ProvMatrixColumn[]; // 8
 }
 
-interface ResponseKeyParams {
+export interface ResponseKeyParams {
   inputMatrixCodecs: ProvMatrixCodec[]; // 4
   encodedKeyMaps: Uint8Array[]; // 4 x 8B
   decodedKeyMaps: Uint8Array[]; // 4 x 8B
   roundKeyMasks: Uint8Array; // 176B
 }
 
-interface SpimParams {
+export interface SpimParams {
   key: Uint8Array; // 16B
   iv: Uint8Array; // 16B
 }
 
-interface SelectorParams {
+export interface SelectorParams {
   key: Uint8Array; // 16B
   iv: Uint8Array; // 16B
   inputMask: Uint8Array; // 16B
 }
 
-interface ProvStartParams {
+export interface ProvStartParams {
   selector: SelectorParams;
   hardware: Uint8Array; // 272B
   spim: SpimParams;
@@ -187,7 +199,7 @@ interface ProvStartParams {
   digestKey: Uint8Array; // 16B
 }
 
-interface ProvEndParams {
+export interface ProvEndParams {
   spim: SpimParams;
   responseKey: ResponseKeyParams;
   keyDerivationKey: Uint8Array; // 16B
@@ -288,7 +300,7 @@ function readResponseKeyParams(r: ParamReader): ResponseKeyParams {
   return { inputMatrixCodecs, encodedKeyMaps, decodedKeyMaps, roundKeyMasks };
 }
 
-function parseProvStartParams(): ProvStartParams {
+export function parseProvStartParams(): ProvStartParams {
   const r = new ParamReader(adiParamRequestData);
   const selector: SelectorParams = {
     key: r.read(16),
@@ -304,7 +316,7 @@ function parseProvStartParams(): ProvStartParams {
   return { selector, hardware, spim, responseKey, hashSuffix, digestKey };
 }
 
-function parseProvEndParams(): ProvEndParams {
+export function parseProvEndParams(): ProvEndParams {
   const r = new ParamReader(adiParamEndData);
   const spim: SpimParams = { key: r.read(16), iv: r.read(16) };
   const responseKey = readResponseKeyParams(r);
@@ -349,7 +361,7 @@ function invertByteMap(basis: Uint8Array): Uint8Array {
   return inv;
 }
 
-function decodeResponseKey(material: Uint8Array, p: ResponseKeyParams): Uint8Array {
+export function decodeResponseKey(material: Uint8Array, p: ResponseKeyParams): Uint8Array {
   if (material.length !== 240) {
     throw new Error(`auth: expected 240B SPIM material, got ${material.length}`);
   }
@@ -386,7 +398,7 @@ function decodeResponseKey(material: Uint8Array, p: ResponseKeyParams): Uint8Arr
   return sched[0]!;
 }
 
-function decodeSPIMMaterial(ct: Uint8Array, p: SpimParams): Uint8Array {
+export function decodeSPIMMaterial(ct: Uint8Array, p: SpimParams): Uint8Array {
   if (ct.length !== 240) {
     throw new Error(`auth: expected 240B SPIM ciphertext, got ${ct.length}`);
   }
@@ -485,7 +497,7 @@ export function makeProvisioningHardwareDigest(hwHash: Uint8Array, params256?: U
   return sha1(mixed);
 }
 
-function encryptProvInput(
+export function encryptProvInput(
   data: Uint8Array,
   key: Uint8Array,
   iv: Uint8Array,
@@ -503,7 +515,7 @@ function encryptProvInput(
   return out;
 }
 
-function takeSelectorEntropy(bytes: Uint8Array): Uint8Array {
+export function takeSelectorEntropy(bytes: Uint8Array): Uint8Array {
   const out = new Uint8Array(32);
   let n = 0;
   for (let i = 0; i < bytes.length; i++) {
@@ -515,7 +527,7 @@ function takeSelectorEntropy(bytes: Uint8Array): Uint8Array {
   throw new Error("auth: provisioning selector needs 32 nonzero random bytes");
 }
 
-function hasEndPacketFormat(pkt: Uint8Array): boolean {
+export function hasEndPacketFormat(pkt: Uint8Array): boolean {
   if (![311, 375, 487, 503].includes(pkt.length)) return false;
   const ver = u32be(pkt, 0);
   const payloadSize = u32be(pkt, 20);
@@ -523,7 +535,7 @@ function hasEndPacketFormat(pkt: Uint8Array): boolean {
   return ver === 4 && payloadSize === pkt.length - 55 && marker === PROV_PTM_MARKER;
 }
 
-function verifyEndPacket(pkt: Uint8Array, authKey: Uint8Array): boolean {
+export function verifyEndPacket(pkt: Uint8Array, authKey: Uint8Array): boolean {
   if (!hasEndPacketFormat(pkt)) return false;
   const sum = sha1(pkt.subarray(4, pkt.length - 27));
   const enc = aesBlockEncrypt(authKey, sum.subarray(0, 16));
@@ -533,6 +545,167 @@ function verifyEndPacket(pkt: Uint8Array, authKey: Uint8Array): boolean {
   let diff = 0;
   for (let i = 0; i < 20; i++) diff |= exp[i]! ^ pkt[pkt.length - 27 + i]!;
   return diff === 0;
+}
+
+export function parseStartParameters(): ProvStartParams {
+  return parseProvStartParams();
+}
+
+export function parseEndParameters(): ProvEndParams {
+  return parseProvEndParams();
+}
+
+export function parseSelectorSource(): [Uint8Array, Uint8Array] {
+  if (adiParamRequestData.length !== 1020) throw new Error("auth: request_data must be 1020 bytes");
+  return [adiParamRequestData.slice(988, 1004), adiParamRequestData.slice(1004, 1020)];
+}
+
+export interface ChallengeFields {
+  encryptedMaterial: Uint8Array;
+  encryptedDigestParameter: Uint8Array;
+  echoedServerField: Uint8Array;
+}
+
+export function readChallengeFields(spim: Uint8Array): ChallengeFields {
+  if (spim.length < PROV_CHALLENGE_MIN) {
+    throw new Error("auth: provisioning challenge is truncated");
+  }
+  if (
+    u32be(spim, 0) !== 4 ||
+    u32be(spim, 4) !== 240 ||
+    u32be(spim, 264) !== 52 ||
+    u32be(spim, 268) !== 4
+  ) {
+    throw new Error("auth: unsupported provisioning challenge field layout");
+  }
+  return {
+    encryptedMaterial: spim.slice(8, 248),
+    encryptedDigestParameter: spim.slice(248, 264),
+    echoedServerField: spim.slice(264, 324),
+  };
+}
+
+export function transformEndDigest(digest: Uint8Array, key: Uint8Array): Uint8Array {
+  if (digest.length !== 20) throw new Error("auth: digest must be 20 bytes");
+  const block = aesBlockEncrypt(key, digest.subarray(0, 16));
+  return concat(block, digest.subarray(16, 20));
+}
+
+export function verifyChallenge(spim: Uint8Array, authenticationKey: Uint8Array): boolean {
+  if (spim.length !== 347) return false;
+  if (
+    u32be(spim, 0) !== 4 ||
+    u32be(spim, 4) !== 240 ||
+    u32be(spim, 264) !== 52 ||
+    u32be(spim, 268) !== 4 ||
+    u32be(spim, 320) !== 0xed9281d8
+  ) {
+    return false;
+  }
+  const tag = transformEndDigest(sha1(spim.subarray(4, 324)), authenticationKey);
+  let diff = 0;
+  for (let i = 0; i < tag.length; i++) diff |= tag[i]! ^ spim[324 + i]!;
+  return diff === 0;
+}
+
+export function makeSelectorInput(
+  randomBytes32: Uint8Array,
+  sourceKey: Uint8Array,
+  sourceIV: Uint8Array,
+  inputMask: Uint8Array,
+): Uint8Array {
+  const out = encryptProvInput(randomBytes32, sourceKey, sourceIV, new Uint8Array(16));
+  for (let i = 0; i < out.length; i++) out[i] = out[i]! ^ inputMask[i % 16]!;
+  return out;
+}
+
+export function hardwareTag(hardwareHash: Uint8Array, parameters: Uint8Array): Uint8Array {
+  if (parameters.length !== 272) throw new Error("auth: hardware parameters must be 272 bytes");
+  const digest = makeProvisioningHardwareDigest(hardwareHash, parameters.subarray(0, 256));
+  const encrypted = aesBlockEncrypt(parameters.subarray(256, 272), digest.subarray(0, 16));
+  const out = new Uint8Array(20);
+  out.set(encrypted, 0);
+  out.set(digest.subarray(16, 20), 16);
+  return out;
+}
+
+export function makeProvisioningBody(
+  encryptedMaterial: Uint8Array,
+  deviceTag: Uint8Array,
+  entropy: BodyEntropy,
+  dsid: bigint | number,
+  unixSeconds: number,
+  platform = 2,
+): Uint8Array {
+  if (encryptedMaterial.length !== 32 || deviceTag.length !== 20) {
+    throw new Error("auth: expected 32 bytes of material and a 20-byte device tag");
+  }
+  if (
+    entropy.sessionRandom.length !== 32 ||
+    entropy.firstNonce.length !== 20 ||
+    entropy.secondNonce.length !== 20 ||
+    entropy.padding.length !== 12
+  ) {
+    throw new Error("auth: invalid provisioning body entropy lengths");
+  }
+  const body = new Uint8Array(160);
+  putU32be(body, 0, 32);
+  body.set(encryptedMaterial, 4);
+  putU32be(body, 36, 32);
+  body.set(entropy.sessionRandom, 40);
+  body.set(deviceTag, 72);
+  body.set(entropy.firstNonce, 92);
+  body.set(entropy.secondNonce, 112);
+  putU64be(body, 132, BigInt.asUintN(64, BigInt(dsid)));
+  putU32be(body, 140, unixSeconds >>> 0);
+  putU32be(body, 144, platform >>> 0);
+  body.set(entropy.padding, 148);
+  return body;
+}
+
+export function makeStartBody(
+  selectorInput: Uint8Array,
+  hardwareHash: Uint8Array,
+  entropy: BodyEntropy,
+  dsid: bigint | number,
+  unixSeconds: number,
+  parameters: ProvStartParams,
+  platform = 2,
+): Uint8Array {
+  const encrypted = encryptProvInput(
+    selectorInput,
+    parameters.selector.key,
+    parameters.selector.iv,
+    parameters.selector.inputMask,
+  );
+  const tag = hardwareTag(hardwareHash, parameters.hardware);
+  return makeProvisioningBody(encrypted, tag, entropy, dsid, unixSeconds, platform);
+}
+
+export function decryptAuthenticatedEndPacket(
+  spimCiphertext: Uint8Array,
+  packet: Uint8Array,
+  trustKey: Uint8Array,
+  params: { spim: SpimParams; responseKey: ResponseKeyParams; keyDerivationKey: Uint8Array; authenticationKey: Uint8Array },
+): Uint8Array {
+  if (!verifyEndPacket(packet, params.authenticationKey)) {
+    throw new Error("auth: PTM packet framing or authentication is invalid");
+  }
+  const material = decodeSPIMMaterial(spimCiphertext, params.spim);
+  const respKey = decodeResponseKey(material, params.responseKey);
+  const inter = aesBlockEncrypt(respKey, trustKey);
+  const payloadKey = aesBlockEncrypt(params.keyDerivationKey, inter);
+  const size = packet.length - 55;
+  const payload = new Uint8Array(size);
+  let prev = packet.subarray(4, 20);
+  for (let off = 0; off < size; off += 16) {
+    const blk = packet.subarray(24 + off, 24 + off + 16);
+    const pt = aesBlockDecrypt(payloadKey, blk);
+    const n = Math.min(16, size - off);
+    for (let i = 0; i < n; i++) payload[off + i] = pt[i]! ^ prev[i]!;
+    prev = blk;
+  }
+  return payload;
 }
 
 export class StoreProvisioningSession {
@@ -671,6 +844,112 @@ export class StoreProvisioningSession {
       profile: PROFILE_STORE,
       profile_data: toHex(this.startBody.subarray(72, 132)),
       secondary: toHex(payload.subarray(4, 276)),
+      encrypted_seed: toHex(this.startBody.subarray(4, 36)),
+      extra_data: "0000000000000000",
+    };
+  }
+}
+
+export class GrandSlamProvisioningSession {
+  private readonly challenge: Uint8Array;
+  private readonly startBody: Uint8Array;
+  private readonly packet: Uint8Array;
+  readonly platform: number;
+
+  constructor(
+    challenge: Uint8Array,
+    selectorRandom: Uint8Array,
+    hardwareHash: Uint8Array,
+    entropy: BodyEntropy,
+    nonce: Uint8Array,
+    unixSeconds: number,
+    opts: { platform?: number } = {},
+  ) {
+    const platform = opts.platform ?? PLATFORM_WINDOWS;
+    if (!(SUPPORTED_GSA_PLATFORMS as readonly number[]).includes(platform)) {
+      throw new Error(`auth: unsupported GrandSlam provisioning platform: ${platform}`);
+    }
+    if (nonce.length !== 16 || hardwareHash.length !== 20) {
+      throw new Error("auth: nonce must be 16 bytes and the hardware hash 20 bytes");
+    }
+    const end = parseProvEndParams();
+    if (!verifyChallenge(challenge, end.authKey)) {
+      throw new Error("auth: SPIM challenge framing or authentication is invalid");
+    }
+    const start = parseProvStartParams();
+    const [sourceKey, sourceIV] = parseSelectorSource();
+    const selected = takeSelectorEntropy(selectorRandom);
+    const selectorInput = makeSelectorInput(selected, sourceKey, sourceIV, start.selector.inputMask);
+    this.challenge = challenge.slice();
+    this.platform = platform;
+    this.startBody = makeStartBody(
+      selectorInput,
+      hardwareHash,
+      entropy,
+      -2,
+      unixSeconds,
+      start,
+      platform,
+    );
+    const fields = readChallengeFields(this.challenge);
+    const material = decodeSPIMMaterial(fields.encryptedMaterial, start.spim);
+    const respKey = decodeResponseKey(material, start.responseKey);
+    let prev: Uint8Array = nonce.slice();
+    const cipher = new Uint8Array(160);
+    for (let off = 0; off < 160; off += 16) {
+      const blk = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) blk[i] = prev[i]! ^ this.startBody[off + i]!;
+      prev = aesBlockEncrypt(respKey, blk);
+      cipher.set(prev, off);
+    }
+    const parameter = aesBlockDecrypt(start.digestKey, fields.encryptedDigestParameter);
+    const tag = sha256(concat(cipher, parameter, start.hashSuffix));
+    const pkt = new Uint8Array(GSA_PACKET_LEN);
+    pkt[3] = 5;
+    pkt.set(nonce, 4);
+    pkt[23] = 160;
+    pkt.set(cipher, 24);
+    pkt.set(tag, 184);
+    pkt.set(fields.echoedServerField, 216);
+    this.packet = pkt;
+  }
+
+  request(): Uint8Array {
+    return this.packet.slice();
+  }
+
+  finish(ptm: Uint8Array, trustKey: Uint8Array): DeviceProfileFile["state"] {
+    if (trustKey.length !== 16) throw new Error("auth: trust key must be 16 bytes");
+    const end = parseProvEndParams();
+    if (!verifyEndPacket(ptm, end.authKey)) {
+      throw new Error("auth: PTM packet framing or authentication is invalid");
+    }
+    const payload = decryptAuthenticatedEndPacket(
+      this.challenge.subarray(8, 248),
+      ptm,
+      trustKey,
+      {
+        spim: end.spim,
+        responseKey: end.responseKey,
+        keyDerivationKey: end.keyDerivationKey,
+        authenticationKey: end.authKey,
+      },
+    );
+    const platform = u32be(this.startBody, 144);
+    const secondarySize = GSA_SECONDARY_SIZES[platform];
+    if (!secondarySize || payload.length !== secondarySize + 48) {
+      throw new Error("auth: unsupported GrandSlam provisioning payload length");
+    }
+    if (u32be(payload, 0) !== secondarySize || u32be(payload, secondarySize + 4) !== 32) {
+      throw new Error("auth: unsupported GrandSlam provisioning payload fields");
+    }
+    let diff = 0;
+    for (let i = 0; i < 32; i++) diff |= this.startBody[40 + i]! ^ payload[secondarySize + 8 + i]!;
+    if (diff !== 0) throw new Error("auth: GrandSlam response belongs to a different start session");
+    return {
+      profile: PROFILE_GRANDSLAM,
+      profile_data: toHex(this.startBody.subarray(72, 132)),
+      secondary: toHex(payload.subarray(4, 4 + secondarySize)),
       encrypted_seed: toHex(this.startBody.subarray(4, 36)),
       extra_data: "0000000000000000",
     };
@@ -1057,4 +1336,141 @@ export async function provisionStoreFromChallenge(
     clock,
     signal: opts?.signal,
   });
+}
+
+
+export interface ProvisionWindowsOptions {
+  deviceId?: string;
+  localUserHash?: string;
+  hardware?: Uint8Array;
+  machineGuid?: string;
+  storefront?: string;
+  nowMs?: number;
+  startUrl?: string;
+  finishUrl?: string;
+  entropy?: BodyEntropy;
+  startHeaders?: Record<string, string>;
+  selectorRandom?: Uint8Array;
+  nonce?: Uint8Array;
+  signal?: AbortSignal;
+}
+
+function randomUUIDUpper(rand: () => Uint8Array = () => randomBytes(16)): string {
+  const b = rand();
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  let s = "";
+  for (let i = 0; i < 16; i++) s += b[i]!.toString(16).padStart(2, "0");
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`.toUpperCase();
+}
+
+/**
+ * Provisions a Windows GrandSlam ADI device profile (208-byte secondary) using the
+ * GSA/GVN control headers and 276-byte CPIM exchange (Hiro provision_windows_device).
+ */
+export async function provisionWindowsDevice(
+  http: HttpClient,
+  opts: ProvisionWindowsOptions = {},
+): Promise<DeviceProfileFile> {
+  const nowSec = opts.nowMs !== undefined ? Math.floor(opts.nowMs / 1000) : Math.floor(Date.now() / 1000);
+  const deviceId = (opts.deviceId ?? randomUUIDUpper()).toUpperCase();
+  const localUserHash = (opts.localUserHash ?? toHex(randomBytes(32))).toUpperCase();
+  const hardware = opts.hardware ?? sha1(utf8(`hiro:win-hardware:v1:${deviceId}`));
+  if (hardware.length !== 20) throw new Error("auth: windows hardware hash must be 20 bytes");
+  const machineGuid = opts.machineGuid ?? windowsMachineGuid(hardware);
+  const entropy = opts.entropy ?? {
+    sessionRandom: randomBytes(32),
+    firstNonce: randomBytes(20),
+    secondNonce: randomBytes(20),
+    padding: randomBytes(12),
+  };
+  const control: Record<string, string> = {
+    "User-Agent": "iCloud/7.4",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-Mme-Device-Id": deviceId,
+    "X-Apple-I-MD-LU": localUserHash,
+    "X-MMe-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iCloud/1)>",
+    "X-Apple-Client-App-Name": "Setup",
+    "X-Apple-I-Client-Time": new Date(nowSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    "X-Apple-I-TimeZone": "UTC",
+    "X-Apple-Locale": "en_US",
+  };
+  if (opts.startHeaders) {
+    for (const [k, v] of Object.entries(opts.startHeaders)) {
+      for (const existing of Object.keys(control)) {
+        if (existing.toLowerCase() === k.toLowerCase()) delete control[existing];
+      }
+      control[k] = v;
+    }
+  }
+  let startUrl = opts.startUrl?.trim() ?? "";
+  let finishUrl = opts.finishUrl?.trim() ?? "";
+  if (!startUrl || !finishUrl) {
+    const lookupReq: HttpRequest = { method: "GET", url: GSA_LOOKUP_URL, headers: control, signal: opts.signal };
+    const lookupResp = await doGsaRequest(http, lookupReq);
+    if (lookupResp.status !== 200) throw new Error(`auth: windows GS lookup failed (HTTP ${lookupResp.status})`);
+    const lookup = decodePlistOrJSON(lookupResp.body);
+    const urls = asDict(lookup.urls);
+    if (!startUrl) startUrl = typeof urls?.midStartProvisioning === "string" ? urls.midStartProvisioning : "";
+    if (!finishUrl) finishUrl = typeof urls?.midFinishProvisioning === "string" ? urls.midFinishProvisioning : "";
+  }
+  if (!startUrl || !finishUrl) throw new Error("auth: windows provisioning endpoints are missing");
+  const parsedStart = validateAppleHttpsUrl(startUrl, "midStartProvisioning");
+  const parsedFinish = validateAppleHttpsUrl(finishUrl, "midFinishProvisioning");
+  const empty = utf8(plistEncode({ Header: {}, Request: {} }));
+  const startResp = isAppleGsaHost(parsedStart.hostname)
+    ? await doGsaRequest(http, { method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal })
+    : await http.do({ method: "POST", url: startUrl, headers: control, body: empty, signal: opts.signal });
+  if (startResp.status !== 200) throw new Error(`auth: windows start provisioning failed (HTTP ${startResp.status})`);
+  const startDoc = decodePlistOrJSON(startResp.body);
+  const started = asDict(startDoc.Response) ?? {};
+  const st = asDict(started.Status);
+  if (st && ((typeof st.ec === "number" && st.ec !== 0) || (typeof st.ec === "bigint" && st.ec !== 0n))) {
+    throw new Error(`auth: windows start provisioning rejected (ec=${String(st.ec)})`);
+  }
+  const spim = extractBytesField(started, "spim");
+  const sess = new GrandSlamProvisioningSession(
+    spim,
+    opts.selectorRandom ?? randomBytes(64),
+    hardware,
+    entropy,
+    opts.nonce ?? randomBytes(16),
+    nowSec,
+    { platform: PLATFORM_WINDOWS },
+  );
+  const finishBody = utf8(
+    plistEncode({
+      Header: {},
+      Request: { cpim: toB64(sess.request()) },
+    }),
+  );
+  const finishResp = isAppleGsaHost(parsedFinish.hostname)
+    ? await doGsaRequest(http, { method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal })
+    : await http.do({ method: "POST", url: finishUrl, headers: control, body: finishBody, signal: opts.signal });
+  if (finishResp.status !== 200) throw new Error(`auth: windows finish provisioning failed (HTTP ${finishResp.status})`);
+  const finishedDoc = decodePlistOrJSON(finishResp.body);
+  const finished = asDict(finishedDoc.Response) ?? {};
+  const status = asDict(finished.Status);
+  if (status && ((typeof status.ec === "number" && status.ec !== 0) || (typeof status.ec === "bigint" && status.ec !== 0n))) {
+    throw new Error(`auth: windows finish provisioning rejected (ec=${String(status.ec)})`);
+  }
+  const trustKey = extractBytesField(finished, "tk");
+  const ptm = extractBytesField(finished, "ptm");
+  if (trustKey.length !== 16) throw new Error("auth: windows trust key must be 16 bytes");
+  const routingInfoRaw = finished["X-Apple-I-MD-RINFO"];
+  const routingInfo = typeof routingInfoRaw === "string" ? routingInfoRaw.trim() : String(routingInfoRaw ?? "").trim();
+  if (!routingInfo) throw new Error("auth: windows finish provisioning missing X-Apple-I-MD-RINFO");
+  const state = sess.finish(ptm, trustKey);
+  return {
+    android_id: "",
+    device_id: deviceId,
+    store_guid: "",
+    guid: machineGuid,
+    storefront: opts.storefront ?? DEFAULT_STOREFRONT,
+    local_user_hash: localUserHash,
+    routing_info: routingInfo,
+    platform_name: "windows",
+    user_agent: "",
+    state,
+  };
 }

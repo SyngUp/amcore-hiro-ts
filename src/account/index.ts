@@ -43,3 +43,52 @@ export {
   deriveH3AccountFields as deriveClassicKeybagH3AccountFields,
   type SubKeyBagResult,
 } from "./classic-keybag.js";
+export * from "./adi-profiles.js";
+export * from "./adi-parameters.js";
+export * from "./file-key.js";
+export * from "./kbsync.js";
+export * from "./state-import.js";
+export {
+  CLIENT_ENVIRONMENTS,
+  CLIENT_INFO,
+  CONTROL_AGENT,
+  clientEnvironment,
+  hardwareHash,
+  profile,
+  type ClientEnvironment,
+} from "./profile.js";
+export {
+  parseStateFile,
+  parseStateBody,
+  validateStateBody,
+  decodeStateFileBody,
+  computeStateFileTag,
+  verifyStateFileTag,
+  deriveStateFileTagKey,
+  deriveStateFileBodyKey,
+  decodeBoundStateFile,
+  stateFileProfileHash,
+  PROFILE_STORE as STATE_PROFILE_STORE,
+  PROFILE_GRANDSLAM as STATE_PROFILE_GRANDSLAM,
+  stateFile,
+  type StateFileView,
+  type DecodedStateBody,
+} from "./state-file.js";
+export {
+  DEFAULT_SESSION_FILENAME,
+  DEFAULT_COOKIE_DOMAIN,
+  DEFAULT_RUN_STOREFRONT,
+  DEFAULT_RUN_AGENT,
+  PLAYBACK_AUTH_CODES,
+  normalizeCookies,
+  extractSessionAmpTokens,
+  buildRunSession,
+  toStoreSessionDict,
+  classifyGuidShape,
+  describeGuid,
+  updateSessionAmpTokensObject,
+  runSession,
+  type SessionCookie,
+  type AmpTokens,
+  type BuildRunSessionOptions,
+} from "./run-session.js";

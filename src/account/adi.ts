@@ -6,6 +6,16 @@ import {
   arithInitial, arithRoundConsts, seedCipher, secondaryCipher, matrixCodecs,
   storeKeyOutputMaps, counterModuli, storeWordMask, encodedKeyOffsets, decodedKeyOffsets,
 } from "./adi-tables.generated.js";
+import {
+  decodeAndroidDeviceKey,
+  decodeMacDeviceKey,
+  decodeWindowsDeviceKey,
+  generateAndroidOtp,
+  generateMacOtp,
+  generateWindowsOtp,
+  otpHeader,
+  timeCounter,
+} from "./adi-profiles.js";
 
 export type { AdiStateJSON };
 export interface DeviceProfileJSON {
@@ -169,15 +179,55 @@ export function generateStoreOTP(seed: Uint8Array, counter: number, deviceKey: U
   }
   return state;
 }
+function profileBigInt(profile: number | string): bigint | null {
+  try {
+    if (typeof profile === "string") return BigInt(profile.trim());
+    if (typeof profile === "number" && Number.isFinite(profile)) return BigInt(Math.trunc(profile));
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function deviceKeyFromState(state: AdiStateJSON): Uint8Array {
+  const profile = profileBigInt(state.profile);
+  const secondary = fromHex(state.secondary);
+  const isStore =
+    profile === 0xffffffffffffffffn || (profile !== 0xfffffffffffffffen && secondary.length === 272);
+  if (isStore) {
+    return decodeStoreDeviceKey(decodeStoreSecondary(secondary));
+  }
+  if (secondary.length === 400) return decodeMacDeviceKey(secondary);
+  if (secondary.length === 208) return decodeWindowsDeviceKey(secondary);
+  return decodeAndroidDeviceKey(secondary);
+}
+
 export function otpHeaderFromState(state: AdiStateJSON, unixSeconds: number): string {
   const seed = decodeStateSeed(fromHex(state.encrypted_seed));
-  const decoded = decodeStoreSecondary(fromHex(state.secondary));
-  const deviceKey = decodeStoreDeviceKey(decoded);
-  const payload = generateStoreOTP(seed, Math.floor(unixSeconds / 30) >>> 0, deviceKey);
-  const buf = new Uint8Array(24);
-  buf.set([0, 0, 0, 4, 0, 0, 0, 16]);
-  buf.set(payload, 8);
-  return toB64(buf);
+  const profile = profileBigInt(state.profile);
+  const secondary = fromHex(state.secondary);
+  const isStore =
+    profile === 0xffffffffffffffffn || (profile !== 0xfffffffffffffffen && secondary.length === 272);
+  const counter = timeCounter(unixSeconds);
+  if (isStore) {
+    const decoded = decodeStoreSecondary(secondary);
+    const deviceKey = decodeStoreDeviceKey(decoded);
+    const payload = generateStoreOTP(seed, counter, deviceKey);
+    return otpHeader(payload, { grandslam: false, platform: 1 });
+  }
+  if (secondary.length === 400) {
+    const payload = generateMacOtp(seed, counter, decodeMacDeviceKey(secondary));
+    return otpHeader(payload, { grandslam: true, platform: 1 });
+  }
+  if (secondary.length === 208) {
+    const payload = generateWindowsOtp(seed, counter, decodeWindowsDeviceKey(secondary));
+    return otpHeader(payload, { grandslam: true, platform: 2 });
+  }
+  const payload = generateAndroidOtp(seed, counter, decodeAndroidDeviceKey(secondary));
+  return otpHeader(payload, {
+    grandslam: profile !== 0xffffffffffffffffn,
+    platform: secondary.length === 384 ? 4 : 1,
+  });
 }
 export function machineIDHeaderFromState(state: AdiStateJSON): string {
   return toB64(fromHex(state.profile_data));
