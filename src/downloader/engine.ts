@@ -28,6 +28,7 @@ import {
 } from "../lyrics/index.js";
 import type { Manager } from "../manager.js";
 import {
+  decryptClassicMp4,
   decryptFragmentDetailed,
   inspectInitDefaults,
   muxDualTrackFmp4,
@@ -35,6 +36,7 @@ import {
   muxProgressiveMP4,
   parseTencEntries,
   plausibilityChecker,
+  retagMP4,
   setMultiValueCustom,
   transformInitSegment,
   type AlacRepairReport,
@@ -43,6 +45,13 @@ import {
   type MP4TrackTags,
   type OutputSink,
 } from "../mp4/index.js";
+import {
+  deriveAssetKeys,
+  selectClassicAsset,
+  verifyClassicChunks,
+  type ClassicAsset,
+  type TrackKeyMaterial,
+} from "../fairplay/classic.js";
 import { fetchDirectWithFallback, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import { PlaybackResolver, type ResolvedStream } from "../playback/resolver.js";
 import {
@@ -476,6 +485,181 @@ export class Downloader {
   }
 
   /**
+   * Downloads, verifies, decrypts, patches codec boxes, and retags a Classic non-fragmented
+   * MP4/M4V/M4P asset using per-track derived keys.
+   */
+  private async downloadClassicAsset(
+    client: ReturnType<Manager["client"]>,
+    input: {
+      id: string;
+      asset: ClassicAsset;
+      assets: ClassicAsset[];
+      keysByTrack: Record<string, TrackKeyMaterial>;
+      metadata?: DispatchTrackMetadata;
+      durationSec?: number;
+    },
+    opts: DownloadTrackOptions & { videoQuality?: string },
+    resolvedSongMeta?: CatalogSong,
+    isVideo = false,
+  ): Promise<DownloadedTrack> {
+    const title = resolvedSongMeta?.name || input.metadata?.title || input.id;
+    const asset = input.asset;
+    opts.onProgress?.({
+      stage: "resolve",
+      trackId: input.id,
+      title,
+      segmentsDone: 0,
+      segmentsTotal: 0,
+      bytesDownloaded: 0,
+    });
+    const headers = client.mediaHeaders();
+    const fetchRaw = async (): Promise<Uint8Array> => {
+      let directErr = "";
+      const t0 = performance.now();
+      if (this.directHttp) {
+        try {
+          const resp = await this.directHttp.do({ method: "GET", url: asset.url, headers, signal: opts.signal });
+          if (resp.status === 200 || resp.status === 206) {
+            opts.onTrace?.({
+              label: "classic asset",
+              url: asset.url,
+              via: resp.via,
+              bytes: resp.body.byteLength,
+              elapsedMs: Math.round(performance.now() - t0),
+            });
+            return resp.body;
+          }
+          directErr = `direct HTTP ${resp.status}`;
+        } catch (err) {
+          if (opts.signal?.aborted) throw err;
+          directErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+      const resp = await client.http.do({ method: "GET", url: asset.url, headers, signal: opts.signal });
+      if (resp.status !== 200 && resp.status !== 206) {
+        throw new CoreError(
+          "unavailable",
+          "downloader.classic",
+          `classic asset download failed: HTTP ${resp.status}${directErr ? ` (direct: ${directErr})` : ""}`,
+        );
+      }
+      opts.onTrace?.({
+        label: "classic asset",
+        url: asset.url,
+        via: resp.via,
+        bytes: resp.body.byteLength,
+        elapsedMs: Math.round(performance.now() - t0),
+      });
+      return resp.body;
+    };
+
+    const raw = await fetchRaw();
+    opts.onProgress?.({
+      stage: "segments",
+      trackId: input.id,
+      title,
+      segmentsDone: 1,
+      segmentsTotal: 1,
+      bytesDownloaded: raw.byteLength,
+      totalBytes: raw.byteLength,
+    });
+    const verification = verifyClassicChunks(raw, asset.chunks, {
+      expectedMd5: asset.md5 || "",
+      expectedSize: asset.fileSize,
+    });
+    if (!verification.ok) {
+      throw new CoreError(
+        "crypto",
+        "downloader.classic",
+        `classic asset integrity check failed: ${verification.errors.join("; ")}`,
+      );
+    }
+
+    const keys: Record<string, [Uint8Array, Uint8Array]> = {};
+    for (const [trackName, material] of Object.entries(input.keysByTrack)) {
+      keys[trackName] = [material.key, material.iv];
+    }
+    const decrypted = decryptClassicMp4(raw, keys, { patchBoxes: true });
+
+    const cover = (opts.embedCover ?? true) && (resolvedSongMeta?.artworkUrl || input.metadata?.artworkUrl || asset.artworkUrl)
+      ? await this.artworkCache
+          .fetch(resolvedSongMeta?.artworkUrl || input.metadata?.artworkUrl || asset.artworkUrl, {
+            http: client.http,
+            directHttp: this.directHttp,
+            size: opts.artworkVariant === "max" ? "max" : 5000,
+            variant: opts.artworkVariant,
+            signal: opts.signal,
+            onTrace: opts.onTrace,
+          })
+          .then((r) => r?.data)
+      : undefined;
+
+    const tags: MP4TrackTags = {
+      ...buildAmdlTrackTags({
+        id: input.id,
+        songMeta: resolvedSongMeta,
+        dispatchMeta: input.metadata,
+        cover,
+        artistSeparator: opts.artistSeparator,
+        customTags: opts.customTags,
+      }),
+    };
+    if (asset.isVideo || isVideo) {
+      tags.mediaKind = 6;
+      const flavor = asset.flavor.toLowerCase();
+      tags.hdVideo = flavor === "1080p" ? 2 : flavor === "720p" || flavor === "hdmv" ? 1 : 0;
+    }
+    const finalData = retagMP4(decrypted.data, tags, {
+      freePaddingBytes: opts.freePaddingBytes,
+    }).data;
+
+    const ext = asset.isVideo || isVideo ? "mp4" : "m4a";
+    const suggestedPath = renderPathTemplate(opts.filenameTemplate ?? DEFAULT_TRACK_TEMPLATE, {
+      title: tags.title,
+      artist: tags.artist,
+      albumArtist: tags.albumArtist,
+      album: tags.album,
+      genre: tags.genre,
+      track: tags.trackNumber,
+      disc: tags.discNumber,
+      year: tags.date,
+      codec: asset.isVideo ? "avc1" : "mp4a",
+      sampleRate: 44_100,
+      bitDepth: 16,
+      quality: asset.flavor || "classic",
+      id: input.id,
+      ext,
+    });
+    if (opts.sink) {
+      await opts.sink.write(finalData);
+      await opts.sink.close();
+    }
+    opts.onProgress?.({
+      stage: "done",
+      trackId: input.id,
+      title,
+      segmentsDone: 1,
+      segmentsTotal: 1,
+      bytesDownloaded: raw.byteLength,
+      totalBytes: finalData.byteLength,
+    });
+    return {
+      id: input.id,
+      quality: asset.flavor || "classic",
+      codec: asset.isVideo ? "avc1" : "mp4a",
+      sampleRate: 44_100,
+      bitDepth: 16,
+      durationSec: input.durationSec ?? 0,
+      repairedAlacPackets: 0,
+      suggestedPath,
+      tags,
+      data: finalData,
+      cover,
+      sidecars: [],
+    };
+  }
+
+  /**
    * Downloads, decrypts, repairs, tags, and muxes a single catalog or upload track into a progressive M4A.
    */
   async downloadTrack(trackId: string, opts: DownloadTrackOptions = {}): Promise<DownloadedTrack> {
@@ -575,6 +759,23 @@ export class Downloader {
         data: resp.body,
         sidecars: [],
       };
+    }
+
+    if (stream.classic) {
+      return this.downloadClassicAsset(
+        client,
+        {
+          id: trackId,
+          asset: stream.classic.asset,
+          assets: stream.classic.assets,
+          keysByTrack: stream.classic.keysByTrack,
+          metadata: stream.metadata,
+          durationSec: stream.durationSec,
+        },
+        opts,
+        resolvedSongMeta,
+        stream.classic.asset.isVideo,
+      );
     }
 
     const media = stream.mediaPlaylist;
@@ -944,17 +1145,49 @@ export class Downloader {
     opts: DownloadMusicVideoOptions = {},
   ): Promise<DownloadedTrack> {
     const client = this.manager.client(opts.selector);
-    const dispatch = await client.dispatch(videoId, { signal: opts.signal, onTrace: opts.onTrace });
+    const dispatch = await client.dispatch(videoId, {
+      signal: opts.signal,
+      onTrace: opts.onTrace,
+      bootstrap: true,
+    });
+    if (dispatch.classicAssets && dispatch.classicAssets.length > 0) {
+      const asset = selectClassicAsset(dispatch.classicAssets, {
+        videoQuality: opts.videoQuality ?? "best",
+        preferVideo: true,
+      });
+      const keysByTrack = deriveAssetKeys(asset.sinfs, {
+        isVideo: asset.isVideo,
+        includeSubtitles: true,
+        seedContext: client.classicSeedContext,
+      });
+      const classicOpts: DownloadTrackOptions & { videoQuality?: string } = {
+        ...(opts as DownloadTrackOptions),
+        videoQuality: opts.videoQuality,
+      };
+      return this.downloadClassicAsset(
+        client,
+        {
+          id: videoId,
+          asset,
+          assets: dispatch.classicAssets,
+          keysByTrack,
+          metadata: dispatch.metadata,
+        },
+        classicOpts,
+        opts.songMeta,
+        true,
+      );
+    }
     const masterResp = await fetchDirectWithFallback({
       label: "mv-master.m3u8",
-      url: dispatch.masterUrl,
+      url: dispatch.hlsUrl ?? dispatch.masterUrl,
       directHttp: this.directHttp,
       fallbackHttp: client.http,
       fallbackHeaders: { "User-Agent": client.userAgent },
       signal: opts.signal,
       onTrace: opts.onTrace,
     });
-    const master = parseDualTrackMaster(fromUtf8(masterResp.body), dispatch.masterUrl);
+    const master = parseDualTrackMaster(fromUtf8(masterResp.body), dispatch.hlsUrl ?? dispatch.masterUrl);
     const videoVariant = selectVideoVariant(master, opts.videoQuality ?? "best", opts.videoOptions);
     const audioRendition = selectAudioRenditionForVideo(master, videoVariant, opts.audioGroup);
 

@@ -85,7 +85,7 @@ function positiveInt(v: unknown): number {
   return 0;
 }
 
-function extractSubKeyBag(doc: Record<string, unknown>): Uint8Array | undefined {
+export function extractSubKeyBag(doc: Record<string, unknown>): Uint8Array | undefined {
   const candidates: Record<string, unknown>[] = [doc];
   if (Array.isArray(doc.songList) && doc.songList.length > 0) {
     const first = doc.songList[0];

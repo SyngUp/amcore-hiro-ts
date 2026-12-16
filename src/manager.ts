@@ -2,6 +2,7 @@
 // Handles account registry, selector routing (id / username / region / default),
 // interactive Apple ID + 2FA login, single-flight KeyStore, Leases, Live Radio, and Device Slots.
 
+import { ClassicSeedContext } from "./account/classic-seed.js";
 import { provisionAndLogin, type LoginOptions } from "./account/login.js";
 import type { SubscriptionStatus } from "./account/session-status.js";
 import type { DeviceSlotList } from "./account/slots.js";
@@ -42,6 +43,8 @@ export interface ManagerOptions {
   stateStore?: StateStore;
   /** Pluggable FairPlay key cache (defaults to in-memory LRU+TTL). */
   keyCache?: KeyCacheStore;
+  /** Optional factory creating a ClassicSeedContext for each loaded account. */
+  classicSeedContextFactory?: (record: AccountRecord) => ClassicSeedContext;
 }
 
 export interface ManagedAccountSummary {
@@ -70,6 +73,7 @@ export class Manager {
   readonly keys: KeyStore;
 
   private readonly accounts = new Map<string, ManagedAccount>();
+  private readonly classicSeedContextFactory?: (record: AccountRecord) => ClassicSeedContext;
   private readonly leases = new Map<string, LeaseState>();
   private readonly leaseFlights = new Map<string, Promise<LeaseState>>();
   private defaultAccountId = "";
@@ -79,6 +83,7 @@ export class Manager {
     this.directHttp = opts.directHttp;
     this.stateStore = opts.stateStore ?? new MemoryStateStore();
     this.keys = new KeyStore(opts.keyCache);
+    this.classicSeedContextFactory = opts.classicSeedContextFactory;
   }
 
   static async open(opts: ManagerOptions): Promise<Manager> {
@@ -111,10 +116,11 @@ export class Manager {
     }
   }
 
-  private registerInMemory(record: AccountRecord): ManagedAccount {
+  private registerInMemory(record: AccountRecord, classicSeedContext?: ClassicSeedContext): ManagedAccount {
     const client = new Client(record.device, record.session, {
       http: this.http,
       directHttp: this.directHttp,
+      classicSeedContext: classicSeedContext ?? this.classicSeedContextFactory?.(record),
       onSessionUpdated: async (updatedSession) => {
         record.session = updatedSession;
         record.updatedAt = Date.now();
@@ -149,6 +155,10 @@ export class Manager {
     username?: string;
     region?: string;
     setDefault?: boolean;
+    makeDefault?: boolean;
+    classicSeedContext?: ClassicSeedContext;
+    classicFallbackSeed?: Uint8Array;
+    classicAccountMaterial?: [Uint8Array, string, Uint8Array];
   }): Promise<ManagedAccountSummary> {
     const id = deriveAccountId(input.username || String(input.session.dsid));
     const record: AccountRecord = {
@@ -159,9 +169,17 @@ export class Manager {
       session: input.session,
       updatedAt: Date.now(),
     };
-    const entry = this.registerInMemory(record);
+    const seedCtx =
+      input.classicSeedContext ??
+      (input.classicFallbackSeed || input.classicAccountMaterial
+        ? new ClassicSeedContext({
+            fallbackSeed: input.classicFallbackSeed,
+            accountMaterial: input.classicAccountMaterial,
+          })
+        : undefined);
+    const entry = this.registerInMemory(record, seedCtx);
     await this.stateStore.set(`${ACCOUNT_PREFIX}${id}.json`, JSON.stringify(record));
-    if (input.setDefault || !this.defaultAccountId) {
+    if (input.setDefault || input.makeDefault || !this.defaultAccountId) {
       this.defaultAccountId = id;
       await this.stateStore.set(DEFAULT_ACCOUNT_KEY, id);
     }

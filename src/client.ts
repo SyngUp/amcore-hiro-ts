@@ -3,6 +3,7 @@
 // subscription leases, live radio linear keys, and remote device slot management.
 
 import { machineIDHeaderFromState, otpHeaderFromState } from "./account/adi.js";
+import { ClassicSeedContext } from "./account/classic-seed.js";
 import {
   DEFAULT_TOKEN_EXPIRY_SKEW_SEC,
   acquireAMPTokens,
@@ -34,10 +35,12 @@ import {
 import { listDeviceSlots, removeDeviceSlot, type DeviceSlotList } from "./account/slots.js";
 import { normalizeSong, type CatalogSong } from "./ampapi/client.js";
 import { storefrontCountryCode } from "./ampapi/url.js";
+import { extractClassicAssets, type ClassicAsset } from "./fairplay/classic.js";
 import { normalizeAndroidUserAgent } from "./fairplay/identity.js";
 import {
   SYNC_TYPE_LEASE,
   SYNC_TYPE_TRACK,
+  decryptSBSync,
   generateSBSync,
   machineID18FromGUID,
   type SpcTllvOptions,
@@ -49,6 +52,7 @@ import {
   LEASE_ACTION_RENEW,
   LEASE_ACTION_START,
   decodeLeaseBody,
+  extractSubKeyBag,
   validateLeaseDoc,
   type LeaseAction,
   type LeaseState,
@@ -116,10 +120,18 @@ export interface DispatchTrackMetadata {
 
 export interface DispatchResult {
   masterUrl: string;
+  /** Explicit HLS master playlist URL, when present (Classic-only dispatches leave this undefined). */
+  hlsUrl?: string;
   fpsCertUrl: string;
   metadata: DispatchTrackMetadata;
   raw: PlistDict;
   inlineCkc?: Uint8Array;
+  /** Classic non-fragmented assets (music videos / legacy tracks) parsed from the dispatch plist. */
+  classicAssets?: ClassicAsset[];
+  /** Exact sbsync packet sent with this dispatch (708B normal or 628B bootstrap). */
+  sbsyncPacket: Uint8Array;
+  /** Full subscription keybag carried by the dispatch response, if any. */
+  subKeyBag?: Uint8Array;
 }
 
 export interface ClientOptions {
@@ -129,6 +141,12 @@ export interface ClientOptions {
   directHttp?: HttpClient;
   /** Callback invoked whenever cached AMP tokens on session are refreshed. */
   onSessionUpdated?: (session: StoreSessionFile) => Promise<void> | void;
+  /** Instance-scoped Classic seed context (created empty when omitted). */
+  classicSeedContext?: ClassicSeedContext;
+  /** Optional 384/512B fallback Classic media seed. */
+  classicFallbackSeed?: Uint8Array;
+  /** Optional IC-Info.sids + androidId + 60B MID material, used to build a Classic seed context. */
+  classicAccountMaterial?: [Uint8Array, string, Uint8Array];
 }
 
 function asDict(v: unknown): PlistDict | undefined {
@@ -232,6 +250,7 @@ export class Client {
   readonly device: DeviceProfileFile;
   readonly session: StoreSessionFile;
   readonly clock = new AuthoritativeClock();
+  readonly classicSeedContext: ClassicSeedContext;
   private readonly onSessionUpdated?: (session: StoreSessionFile) => Promise<void> | void;
 
   private bag?: PlistDict;
@@ -247,6 +266,48 @@ export class Client {
     this.http = opts.http;
     this.directHttp = opts.directHttp;
     this.onSessionUpdated = opts.onSessionUpdated;
+    this.classicSeedContext =
+      opts.classicSeedContext ??
+      new ClassicSeedContext({
+        accountMaterial: opts.classicAccountMaterial,
+        fallbackSeed: opts.classicFallbackSeed,
+      });
+  }
+
+  /** CDN headers matching Hiro's cdn_headers (User-Agent + session cookies). */
+  mediaHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { "User-Agent": this.userAgent };
+    const cookies = this.session.cookies;
+    if (Array.isArray(cookies)) {
+      const hdr = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+      if (hdr) headers.Cookie = hdr;
+    } else if (cookies && typeof cookies === "object") {
+      const hdr = Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join("; ");
+      if (hdr) headers.Cookie = hdr;
+    }
+    return headers;
+  }
+
+  /** Decrypt and bind a full dispatch subKeyBag into this client's ClassicSeedContext. */
+  bindClassicSubkeyBag(
+    bag: Uint8Array,
+    sbsyncPacket: Uint8Array,
+    opts?: { dsid?: number | bigint; guid?: string },
+  ): boolean {
+    const dsid = opts?.dsid !== undefined ? BigInt(opts.dsid) : BigInt(String(this.session.dsid));
+    const guid = opts?.guid ?? this.effectiveGuid;
+    const mid18 = machineID18FromGUID(guid);
+    const decrypted = decryptSBSync(sbsyncPacket, dsid, mid18);
+    if (!decrypted.macOk) {
+      throw new CoreError("crypto", "client.bindClassicSubkeyBag", "subKeyBag sbsync MAC verification failed");
+    }
+    const mid60 = fromHex(this.device.state.profile_data);
+    return this.classicSeedContext.bindSubkeybag(bag, decrypted.plaintext, {
+      dsid,
+      mid18,
+      androidId: this.device.android_id,
+      mid60,
+    });
   }
 
   get effectiveGuid(): string {
@@ -331,12 +392,12 @@ export class Client {
 
   async dispatch(
     adamId: string,
-    opts?: { signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
+    opts?: { signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void; bootstrap?: boolean },
   ): Promise<DispatchResult> {
     const dsid = BigInt(String(this.session.dsid));
     const guid = this.effectiveGuid;
 
-    const sendOnce = async (): Promise<PlistDict> => {
+    const sendOnce = async (bootstrap: boolean): Promise<{ doc: PlistDict; pkt: Uint8Array }> => {
       const pkt = generateSBSync(
         dsid,
         SYNC_TYPE_TRACK,
@@ -344,6 +405,7 @@ export class Client {
         machineID18FromGUID(guid),
         undefined,
         this.clock.nowSeconds(),
+        { bootstrap },
       );
       const bodyText = plistEncode({
         guid,
@@ -362,7 +424,7 @@ export class Client {
         opts?.signal,
       );
       opts?.onTrace?.({
-        label: "dispatch",
+        label: bootstrap ? "dispatch(bootstrap)" : "dispatch",
         url: DISPATCH_URL,
         via: resp.via,
         bytes: resp.body.byteLength,
@@ -373,13 +435,14 @@ export class Client {
         if (sf) throw sessionExpiredError("client.dispatch", sf);
         throw new Error(`subPlaybackDispatch HTTP ${resp.status}: ${fromUtf8(resp.body).slice(0, 240)}`);
       }
-      return plistDecodeDict(resp.body);
+      return { doc: plistDecodeDict(resp.body), pkt };
     };
 
-    let doc = await sendOnce();
+    let useBootstrap = opts?.bootstrap ?? false;
+    let { doc, pkt } = await sendOnce(useBootstrap);
     // Retry once on transient AMD-Action:subPlaybackDispatch* refusal after authoritative clock sync (Hiro b0d054a).
     if (isAmdClockRetryable(doc as Record<string, unknown>)) {
-      doc = await sendOnce();
+      ({ doc, pkt } = await sendOnce(useBootstrap));
     }
 
     if (isDeviceLimitDoc(doc as Record<string, unknown>)) {
@@ -387,11 +450,11 @@ export class Client {
         failureType: "3058",
       });
     }
-    const sf = classifySessionFailure(200, doc as Record<string, unknown>);
+    let sf = classifySessionFailure(200, doc as Record<string, unknown>);
     if (sf) throw sessionExpiredError("client.dispatch", sf);
 
-    const list = doc.songList;
-    const first = Array.isArray(list) ? asDict(list[0]) : undefined;
+    let list = doc.songList;
+    let first = Array.isArray(list) ? asDict(list[0]) : undefined;
     if (!first) {
       const formatted = formatDispatchFailure(
         doc as Record<string, unknown>,
@@ -402,14 +465,56 @@ export class Client {
       });
     }
 
-    let masterUrl = "";
+    const needsSeedMaterial = () =>
+      !this.classicSeedContext.hasAccountMaterial && !this.classicSeedContext.fallbackSeed;
+
+    const tryBind = (bag: Uint8Array | undefined, packet: Uint8Array): boolean => {
+      if (!bag || !needsSeedMaterial()) return false;
+      return this.bindClassicSubkeyBag(bag, packet, { dsid, guid });
+    };
+
+    let classicAssets = extractClassicAssets(doc as Record<string, unknown>);
+    let subKeyBag = extractSubKeyBag(doc as Record<string, unknown>);
+    let bound = false;
+    if (classicAssets.length > 0 && needsSeedMaterial()) {
+      if (subKeyBag) {
+        try {
+          bound = tryBind(subKeyBag, pkt);
+        } catch (err) {
+          // A regular 708B dispatch can carry a partial/incompatible keybag; retry bootstrap below.
+          if (useBootstrap || opts?.bootstrap === false) throw err;
+        }
+      }
+      if (!bound && !useBootstrap && opts?.bootstrap !== false) {
+        const retry = await sendOnce(true);
+        doc = retry.doc;
+        pkt = retry.pkt;
+        useBootstrap = true;
+        sf = classifySessionFailure(200, doc as Record<string, unknown>);
+        if (sf) throw sessionExpiredError("client.dispatch", sf);
+        list = doc.songList;
+        first = Array.isArray(list) ? asDict(list[0]) : undefined;
+        if (!first) {
+          const formatted = formatDispatchFailure(doc as Record<string, unknown>);
+          throw new CoreError("unavailable", "client.dispatch", formatted.message);
+        }
+        classicAssets = extractClassicAssets(doc as Record<string, unknown>);
+        subKeyBag = extractSubKeyBag(doc as Record<string, unknown>);
+        tryBind(subKeyBag, pkt);
+      }
+    } else if (useBootstrap && subKeyBag && needsSeedMaterial()) {
+      tryBind(subKeyBag, pkt);
+    }
+
+    let explicitMasterUrl = "";
     for (const k of ["mp-hls-playlist-url", "hls-playlist-url"]) {
       const v = asStr(first[k]);
       if (v) {
-        masterUrl = v;
+        explicitMasterUrl = v;
         break;
       }
     }
+    let masterUrl = explicitMasterUrl;
     if (!masterUrl && Array.isArray(first.assets)) {
       for (const a of first.assets) {
         const u = asStr(asDict(a)?.URL);
@@ -419,7 +524,7 @@ export class Client {
         }
       }
     }
-    if (!masterUrl) {
+    if (!masterUrl && classicAssets.length === 0) {
       const formatted = formatDispatchFailure(doc as Record<string, unknown>);
       throw new CoreError("unavailable", "client.dispatch", formatted.message);
     }
@@ -430,10 +535,14 @@ export class Client {
 
     return {
       masterUrl,
+      hlsUrl: explicitMasterUrl || undefined,
       fpsCertUrl,
       metadata: extractTrackMetadata(first, adamId),
       raw: doc,
       inlineCkc: ckc ? fromB64(ckc) : undefined,
+      classicAssets: classicAssets.length > 0 ? classicAssets : undefined,
+      sbsyncPacket: pkt,
+      subKeyBag,
     };
   }
 
