@@ -438,32 +438,54 @@ export class Client {
       return { doc: plistDecodeDict(resp.body), pkt };
     };
 
-    let useBootstrap = opts?.bootstrap ?? false;
-    let { doc, pkt } = await sendOnce(useBootstrap);
-    // Retry once on transient AMD-Action:subPlaybackDispatch* refusal after authoritative clock sync (Hiro b0d054a).
-    if (isAmdClockRetryable(doc as Record<string, unknown>)) {
-      ({ doc, pkt } = await sendOnce(useBootstrap));
-    }
+    const validateResponse = (candidate: PlistDict): { doc: PlistDict; first: PlistDict } => {
+      if (isDeviceLimitDoc(candidate as Record<string, unknown>)) {
+        throw new CoreError("deviceLimitReached", "client.dispatch", "device slot limit reached (3058)", {
+          failureType: "3058",
+        });
+      }
+      const failure = classifySessionFailure(200, candidate as Record<string, unknown>);
+      if (failure) throw sessionExpiredError("client.dispatch", failure);
+      const list = candidate.songList;
+      const first = Array.isArray(list) ? asDict(list[0]) : undefined;
+      if (!first) {
+        const formatted = formatDispatchFailure(
+          candidate as Record<string, unknown>,
+          `subPlaybackDispatch returned no songList (status=${String(candidate.status)} failureType=${String(candidate.failureType)})`,
+        );
+        throw new CoreError("unavailable", "client.dispatch", formatted.message, {
+          failureType: formatted.diagnostic?.failureType,
+        });
+      }
+      return { doc: candidate, first };
+    };
 
-    if (isDeviceLimitDoc(doc as Record<string, unknown>)) {
-      throw new CoreError("deviceLimitReached", "client.dispatch", "device slot limit reached (3058)", {
-        failureType: "3058",
-      });
-    }
-    let sf = classifySessionFailure(200, doc as Record<string, unknown>);
-    if (sf) throw sessionExpiredError("client.dispatch", sf);
+    const sendValidated = async (
+      bootstrapFlag: boolean,
+    ): Promise<{ doc: PlistDict; pkt: Uint8Array; first: PlistDict }> => {
+      let result = await sendOnce(bootstrapFlag);
+      // Retry once on transient AMD-Action:subPlaybackDispatch* refusal after authoritative clock sync (Hiro b0d054a).
+      if (isAmdClockRetryable(result.doc as Record<string, unknown>)) {
+        result = await sendOnce(bootstrapFlag);
+      }
+      const checked = validateResponse(result.doc);
+      return { doc: checked.doc, pkt: result.pkt, first: checked.first };
+    };
 
-    let list = doc.songList;
-    let first = Array.isArray(list) ? asDict(list[0]) : undefined;
-    if (!first) {
-      const formatted = formatDispatchFailure(
-        doc as Record<string, unknown>,
-        `subPlaybackDispatch returned no songList (status=${String(doc.status)} failureType=${String(doc.failureType)})`,
-      );
-      throw new CoreError("unavailable", "client.dispatch", formatted.message, {
-        failureType: formatted.diagnostic?.failureType,
-      });
-    }
+    const explicitHlsUrlOf = (item: PlistDict): string => {
+      for (const k of ["mp-hls-playlist-url", "hls-playlist-url"]) {
+        const v = asStr(item[k]);
+        if (v) return v;
+      }
+      return "";
+    };
+
+    let useBootstrap = opts?.bootstrap === true;
+    const initial = await sendValidated(useBootstrap);
+    let doc = initial.doc;
+    let pkt = initial.pkt;
+    let first = initial.first;
+    let explicitMasterUrl = explicitHlsUrlOf(first);
 
     const needsSeedMaterial = () =>
       !this.classicSeedContext.hasAccountMaterial && !this.classicSeedContext.fallbackSeed;
@@ -475,45 +497,33 @@ export class Client {
 
     let classicAssets = extractClassicAssets(doc as Record<string, unknown>);
     let subKeyBag = extractSubKeyBag(doc as Record<string, unknown>);
-    let bound = false;
-    if (classicAssets.length > 0 && needsSeedMaterial()) {
+    const classicRelevant = classicAssets.length > 0 && (useBootstrap || !explicitMasterUrl);
+    if (classicRelevant && needsSeedMaterial()) {
+      let bound = false;
       if (subKeyBag) {
         try {
           bound = tryBind(subKeyBag, pkt);
         } catch (err) {
-          // A regular 708B dispatch can carry a partial/incompatible keybag; retry bootstrap below.
-          if (useBootstrap || opts?.bootstrap === false) throw err;
+          // A regular 708B dispatch can carry a partial/incompatible keybag; retry bootstrap below
+          // only when there is no HLS fallback response to preserve.
+          if (useBootstrap || opts?.bootstrap === false || explicitMasterUrl) throw err;
         }
       }
-      if (!bound && !useBootstrap && opts?.bootstrap !== false) {
-        const retry = await sendOnce(true);
+      if (!bound && !useBootstrap && opts?.bootstrap !== false && !explicitMasterUrl) {
+        const retry = await sendValidated(true);
         doc = retry.doc;
         pkt = retry.pkt;
+        first = retry.first;
         useBootstrap = true;
-        sf = classifySessionFailure(200, doc as Record<string, unknown>);
-        if (sf) throw sessionExpiredError("client.dispatch", sf);
-        list = doc.songList;
-        first = Array.isArray(list) ? asDict(list[0]) : undefined;
-        if (!first) {
-          const formatted = formatDispatchFailure(doc as Record<string, unknown>);
-          throw new CoreError("unavailable", "client.dispatch", formatted.message);
-        }
+        explicitMasterUrl = explicitHlsUrlOf(first);
         classicAssets = extractClassicAssets(doc as Record<string, unknown>);
         subKeyBag = extractSubKeyBag(doc as Record<string, unknown>);
         tryBind(subKeyBag, pkt);
       }
-    } else if (useBootstrap && subKeyBag && needsSeedMaterial()) {
+    } else if (useBootstrap && subKeyBag && needsSeedMaterial() && classicAssets.length > 0) {
       tryBind(subKeyBag, pkt);
     }
 
-    let explicitMasterUrl = "";
-    for (const k of ["mp-hls-playlist-url", "hls-playlist-url"]) {
-      const v = asStr(first[k]);
-      if (v) {
-        explicitMasterUrl = v;
-        break;
-      }
-    }
     let masterUrl = explicitMasterUrl;
     if (!masterUrl && Array.isArray(first.assets)) {
       for (const a of first.assets) {

@@ -99,13 +99,15 @@ export class Manager {
       if (!k.endsWith(".json")) continue;
       const raw = await this.stateStore.get(k);
       if (!raw) continue;
+      let record: AccountRecord;
       try {
-        const record = JSON.parse(raw) as AccountRecord;
-        if (record?.id && record.device?.guid && record.session?.dsid) {
-          this.registerInMemory(record);
-        }
+        record = JSON.parse(raw) as AccountRecord;
       } catch {
         // skip corrupted account entry
+        continue;
+      }
+      if (record?.id && record.device?.guid && record.session?.dsid) {
+        this.registerInMemory(record);
       }
     }
     const def = (await this.stateStore.get(DEFAULT_ACCOUNT_KEY))?.trim() ?? "";

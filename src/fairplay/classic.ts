@@ -204,7 +204,7 @@ function iterDerChildren(data: Uint8Array, start: number, end: number): Array<[n
 export interface Sinf2DerMetadata {
   isPkcs7: boolean;
   fourcc: Uint8Array | null;
-  userId: number | null;
+  userId: bigint | null;
   iv16: Uint8Array | null;
 }
 
@@ -261,8 +261,8 @@ export function parseSinf2DerMetadata(data: Uint8Array): Sinf2DerMetadata {
       return { isPkcs7: true, fourcc: null, userId: null, iv16: null };
     }
     const fourcc = data.slice(fields[0]![1], fields[0]![2]);
-    let userId = 0;
-    for (let i = fields[1]![1]; i < fields[1]![2]; i++) userId = userId * 256 + data[i]!;
+    let userId = 0n;
+    for (let i = fields[1]![1]; i < fields[1]![2]; i++) userId = userId * 256n + BigInt(data[i]!);
     let iv16: Uint8Array | null = null;
     for (let i = fields.length - 1; i >= 0; i--) {
       const f = fields[i]!;
@@ -1606,6 +1606,10 @@ export function verifyClassicChunks(
     const chunkSize = chunksInfo.chunkSize;
     const hashes = chunksInfo.hashes;
     if (typeof chunkSize === "number" && chunkSize > 0 && Array.isArray(hashes) && hashes.length > 0) {
+      const expectedChunks = raw.length === 0 ? 0 : Math.ceil(raw.length / chunkSize);
+      if (hashes.length < expectedChunks) {
+        errors.push(`incomplete chunk hash coverage: ${hashes.length} of ${expectedChunks} chunks`);
+      }
       for (let idx = 0; idx < hashes.length; idx++) {
         const start = idx * chunkSize;
         const part = raw.slice(start, start + chunkSize);

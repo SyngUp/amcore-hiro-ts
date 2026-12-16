@@ -26,6 +26,7 @@ import {
 } from "../mp4/index.js";
 import {
   deriveAssetKeys,
+  normalizeVideoQuality,
   selectClassicAsset,
   type ClassicAsset,
   type TrackKeyMaterial,
@@ -257,18 +258,40 @@ export class PlaybackResolver {
     });
 
     const classicAssets = dispatch.classicAssets ?? [];
-    const wantsClassic = classicAssets.length > 0 && (req.video === true || !dispatch.hlsUrl);
+    let wantsClassic = classicAssets.length > 0 && (req.video === true || !dispatch.hlsUrl);
+    if (wantsClassic && req.video === true) {
+      try {
+        normalizeVideoQuality(req.videoQuality ?? "best");
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+        wantsClassic = false;
+      }
+    }
+    let classicAsset: ClassicAsset | null = null;
     if (wantsClassic) {
       const preferVideo = req.video === true || classicAssets.some((a) => a.isVideo);
-      const asset = selectClassicAsset(classicAssets, {
-        videoQuality: req.videoQuality ?? (preferVideo ? "best" : "best"),
-        preferVideo,
-      });
-      const keysByTrack = deriveAssetKeys(asset.sinfs, {
-        isVideo: asset.isVideo,
-        includeSubtitles: true,
-        seedContext: client.classicSeedContext,
-      });
+      try {
+        classicAsset = selectClassicAsset(classicAssets, {
+          videoQuality: req.videoQuality ?? "best",
+          preferVideo,
+        });
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+      }
+    }
+    if (classicAsset) {
+      const asset = classicAsset;
+      let keysByTrack: Record<string, TrackKeyMaterial> | null = null;
+      try {
+        keysByTrack = deriveAssetKeys(asset.sinfs, {
+          isVideo: asset.isVideo,
+          includeSubtitles: true,
+          seedContext: client.classicSeedContext,
+        });
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+      }
+      if (keysByTrack) {
       const meta = asset.metadata;
       const numMeta = (key: string): number | undefined => {
         const v = meta[key];
@@ -295,6 +318,7 @@ export class PlaybackResolver {
         metadata: dispatch.metadata,
         classic: { asset, assets: classicAssets, keysByTrack },
       };
+      }
     }
 
     const masterResp = await fetchDirectWithFallback({

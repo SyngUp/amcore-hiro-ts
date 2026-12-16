@@ -81,8 +81,8 @@ function findBytes(data: Uint8Array, needle: Uint8Array): number {
 
 const FALLBACK_FOURCCS = ["avc1", "mp4a", "c608", "tx3g"].map((s) => utf8(s));
 
-function findFallbackUserIds(data: Uint8Array): Set<number> {
-  const values = new Set<number>();
+function findFallbackUserIds(data: Uint8Array): Set<bigint> {
+  const values = new Set<bigint>();
   for (let i = 0; i + 6 <= data.length; i++) {
     for (const fourcc of FALLBACK_FOURCCS) {
       let match = true;
@@ -95,8 +95,8 @@ function findFallbackUserIds(data: Uint8Array): Set<number> {
       if (nbytes < 1 || nbytes > 8) continue;
       const start = i + 6;
       if (start + nbytes > data.length) continue;
-      let value = 0;
-      for (let k = 0; k < nbytes; k++) value = value * 256 + data[start + k]!;
+      let value = 0n;
+      for (let k = 0; k < nbytes; k++) value = value * 256n + BigInt(data[start + k]!);
       values.add(value);
       // Python re.finditer consumes the 6-byte prefix but not the value bytes.
       i += 5;
@@ -117,7 +117,7 @@ export function parseSinf2Metadata(sinf2Bytes: Uint8Array): [bigint, bigint] {
   const keyId = u32be(data, pos + 12);
 
   const meta = parseSinf2DerMetadata(data);
-  let userId: number | null;
+  let userId: bigint | null;
   if (meta.isPkcs7) {
     if (meta.userId === null) throw new Error("sinf2 PKCS#7 metadata is missing the user id integer");
     userId = meta.userId;
@@ -133,7 +133,7 @@ export function parseSinf2Metadata(sinf2Bytes: Uint8Array): [bigint, bigint] {
     userId = meta.userId;
   }
   const meta10Raw = BigInt(keyId) ^ DESCRIPTOR_META_MASK;
-  const meta18Raw = BigInt(userId) ^ DESCRIPTOR_META_MASK;
+  const meta18Raw = userId ^ DESCRIPTOR_META_MASK;
   return [meta10Raw, meta18Raw];
 }
 
@@ -216,9 +216,9 @@ export class ClassicSeedContext implements ClassicSeedProvider {
       const [m10, m18] = parseSinf2Metadata(sinf2Bytes);
       const key = `fields:${toHex(x16)}:${toHex(context384)}:${toHex(mid60)}:${m10.toString(16)}:${m18.toString(16)}`;
       const cached = this.cache.get(key);
-      if (cached) return cached;
+      if (cached) return cached.slice();
       const seed = deriveSeedForAccountFields(x16, context384, mid60, sinf2Bytes);
-      this.cache.set(key, seed);
+      this.cache.set(key, seed.slice());
       return seed;
     }
     if (this.accountMaterial) {
@@ -226,12 +226,12 @@ export class ClassicSeedContext implements ClassicSeedProvider {
       const [m10, m18] = parseSinf2Metadata(sinf2Bytes);
       const key = `sids:${toHex(sha256(sids))}:${androidId}:${toHex(sha256(mid60))}:${m10.toString(16)}:${m18.toString(16)}`;
       const cached = this.cache.get(key);
-      if (cached) return cached;
+      if (cached) return cached.slice();
       const seed = deriveSeedForSinf2(sids, androidId, mid60, sinf2Bytes);
-      this.cache.set(key, seed);
+      this.cache.set(key, seed.slice());
       return seed;
     }
-    return this.fallbackSeed;
+    return this.fallbackSeed ? this.fallbackSeed.slice() : null;
   }
 }
 

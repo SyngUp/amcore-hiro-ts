@@ -505,7 +505,9 @@ function decodeSidsRecords(sids: Uint8Array, androidId: string): AccountRecord[]
 }
 
 export function deriveAccountRecords(icInfoSids: Uint8Array, androidId: string): AccountRecord[] {
-  return decodeSidsRecordsCached(icInfoSids, androidId).map((r) => r.map((f) => [f[0], f[1]] as AccountField));
+  return decodeSidsRecordsCached(icInfoSids, androidId).map((r) =>
+    r.map((f) => [f[0].slice(), f[1].slice()] as AccountField),
+  );
 }
 
 export function deriveH3AccountFields(h3: Uint8Array, androidId: string): AccountField | null {
@@ -527,7 +529,8 @@ export function deriveAccountFields(icInfoSids: Uint8Array, androidId: string): 
     for (const field of rec) results.set(toHex(field[0]) + toHex(field[1]), field);
   }
   if (results.size !== 1) throw new Error(`expected one account field set, found ${results.size}`);
-  return [...results.values()][0]!;
+  const field = [...results.values()][0]!;
+  return [field[0].slice(), field[1].slice()];
 }
 
 export function deriveX16(icInfoSids: Uint8Array, _adiPb: Uint8Array, androidId: string): Uint8Array {

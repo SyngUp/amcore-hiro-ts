@@ -34,6 +34,7 @@ import {
   muxDualTrackFmp4,
   muxProgressiveM4A,
   muxProgressiveMP4,
+  inspectClassicMp4,
   parseTencEntries,
   plausibilityChecker,
   retagMP4,
@@ -47,6 +48,7 @@ import {
 } from "../mp4/index.js";
 import {
   deriveAssetKeys,
+  normalizeVideoQuality,
   selectClassicAsset,
   verifyClassicChunks,
   type ClassicAsset,
@@ -497,6 +499,8 @@ export class Downloader {
       keysByTrack: Record<string, TrackKeyMaterial>;
       metadata?: DispatchTrackMetadata;
       durationSec?: number;
+      sampleRate?: number;
+      bitDepth?: number;
     },
     opts: DownloadTrackOptions & { videoQuality?: string },
     resolvedSongMeta?: CatalogSong,
@@ -519,7 +523,7 @@ export class Downloader {
       if (this.directHttp) {
         try {
           const resp = await this.directHttp.do({ method: "GET", url: asset.url, headers, signal: opts.signal });
-          if (resp.status === 200 || resp.status === 206) {
+          if (resp.status === 200) {
             opts.onTrace?.({
               label: "classic asset",
               url: asset.url,
@@ -536,7 +540,7 @@ export class Downloader {
         }
       }
       const resp = await client.http.do({ method: "GET", url: asset.url, headers, signal: opts.signal });
-      if (resp.status !== 200 && resp.status !== 206) {
+      if (resp.status !== 200) {
         throw new CoreError(
           "unavailable",
           "downloader.classic",
@@ -580,6 +584,10 @@ export class Downloader {
       keys[trackName] = [material.key, material.iv];
     }
     const decrypted = decryptClassicMp4(raw, keys, { patchBoxes: true });
+    const mediaInfo = inspectClassicMp4(decrypted.data);
+    const sampleRate = mediaInfo.sampleRate ?? input.sampleRate ?? 44_100;
+    const bitDepth = mediaInfo.bitDepth ?? input.bitDepth ?? 16;
+    const durationSec = mediaInfo.durationSec > 0 ? mediaInfo.durationSec : (input.durationSec ?? 0);
 
     const cover = (opts.embedCover ?? true) && (resolvedSongMeta?.artworkUrl || input.metadata?.artworkUrl || asset.artworkUrl)
       ? await this.artworkCache
@@ -624,8 +632,8 @@ export class Downloader {
       disc: tags.discNumber,
       year: tags.date,
       codec: asset.isVideo ? "avc1" : "mp4a",
-      sampleRate: 44_100,
-      bitDepth: 16,
+      sampleRate,
+      bitDepth,
       quality: asset.flavor || "classic",
       id: input.id,
       ext,
@@ -647,9 +655,9 @@ export class Downloader {
       id: input.id,
       quality: asset.flavor || "classic",
       codec: asset.isVideo ? "avc1" : "mp4a",
-      sampleRate: 44_100,
-      bitDepth: 16,
-      durationSec: input.durationSec ?? 0,
+      sampleRate,
+      bitDepth,
+      durationSec,
       repairedAlacPackets: 0,
       suggestedPath,
       tags,
@@ -771,6 +779,8 @@ export class Downloader {
           keysByTrack: stream.classic.keysByTrack,
           metadata: stream.metadata,
           durationSec: stream.durationSec,
+          sampleRate: stream.sampleRate,
+          bitDepth: stream.bitDepth,
         },
         opts,
         resolvedSongMeta,
@@ -1151,32 +1161,48 @@ export class Downloader {
       bootstrap: true,
     });
     if (dispatch.classicAssets && dispatch.classicAssets.length > 0) {
-      const asset = selectClassicAsset(dispatch.classicAssets, {
-        videoQuality: opts.videoQuality ?? "best",
-        preferVideo: true,
-      });
-      const keysByTrack = deriveAssetKeys(asset.sinfs, {
-        isVideo: asset.isVideo,
-        includeSubtitles: true,
-        seedContext: client.classicSeedContext,
-      });
-      const classicOpts: DownloadTrackOptions & { videoQuality?: string } = {
-        ...(opts as DownloadTrackOptions),
-        videoQuality: opts.videoQuality,
-      };
-      return this.downloadClassicAsset(
-        client,
-        {
-          id: videoId,
-          asset,
-          assets: dispatch.classicAssets,
-          keysByTrack,
-          metadata: dispatch.metadata,
-        },
-        classicOpts,
-        opts.songMeta,
-        true,
-      );
+      let asset: ClassicAsset | null = null;
+      try {
+        // Validate Classic-supported video qualities (4k/2160p are HLS-only when available).
+        normalizeVideoQuality(opts.videoQuality ?? "best");
+        asset = selectClassicAsset(dispatch.classicAssets, {
+          videoQuality: opts.videoQuality ?? "best",
+          preferVideo: true,
+        });
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+      }
+      if (asset) {
+        let keysByTrack: Record<string, TrackKeyMaterial> | null = null;
+        try {
+          keysByTrack = deriveAssetKeys(asset.sinfs, {
+            isVideo: asset.isVideo,
+            includeSubtitles: true,
+            seedContext: client.classicSeedContext,
+          });
+        } catch (err) {
+          if (!dispatch.hlsUrl) throw err;
+        }
+        if (keysByTrack) {
+          const classicOpts: DownloadTrackOptions & { videoQuality?: string } = {
+            ...(opts as DownloadTrackOptions),
+            videoQuality: opts.videoQuality,
+          };
+          return this.downloadClassicAsset(
+            client,
+            {
+              id: videoId,
+              asset,
+              assets: dispatch.classicAssets,
+              keysByTrack,
+              metadata: dispatch.metadata,
+            },
+            classicOpts,
+            opts.songMeta,
+            true,
+          );
+        }
+      }
     }
     const masterResp = await fetchDirectWithFallback({
       label: "mv-master.m3u8",

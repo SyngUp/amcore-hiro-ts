@@ -78,7 +78,7 @@ def main() -> None:
 
         from hiro import classic, classic_keybag, classic_seed, classic_seed_expand, classic_sids, crypto, sbsync
         from hiro.auth import provisioning_adjust, tables_gen
-        from tests._fixtures_mp4 import build_classic_mp4
+        from tests._fixtures_mp4 import build_box, build_classic_mp4
         from tests.test_classic_seed import (
             _KEY_ID,
             _UID_VIDEO,
@@ -441,6 +441,15 @@ def main() -> None:
             ("pkcs7_video", _make_pkcs7_sinf2(fourcc=b"avc1", track_type=0x25, key_id=0x05000006)),
             ("pkcs7_audio", _make_pkcs7_sinf2(fourcc=b"mp4a", user_id_bytes=(0x0A0B0C0D0E).to_bytes(5, "big"), track_type=0x24, key_id=0x01020304)),
             ("pkcs7_sub", _make_pkcs7_sinf2(fourcc=b"c608", track_type=0x23, key_id=0x01020304)),
+            (
+                "pkcs7_big_uid",
+                _make_pkcs7_sinf2(
+                    fourcc=b"avc1",
+                    user_id_bytes=(0x20000000000001).to_bytes(7, "big"),
+                    track_type=0x25,
+                    key_id=0x05000006,
+                ),
+            ),
             ("fallback_c608", _sinf2_with_metadata(_KEY_ID, _UID_VIDEO, fourcc=b"c608")),
         ):
             m10, m18 = classic_seed.parse_sinf2_metadata(blob)
@@ -491,6 +500,84 @@ def main() -> None:
             "stats": stats_mp4,
             "handlers": [h.decode() for h in classic_media_handlers(enc_mp4)],
             "p608": {"enc": hx(enc_p608), "pt": hx(pt_p608), "stats": stats_p608},
+        }
+
+        # Multi-audio fixture: track 1 plaintext mp4a, track 2 encrypted drms (must not corrupt track 1).
+        def _enc_full(sample: bytes, k: bytes, iv: bytes) -> bytes:
+            nblk = (len(sample) // 16) * 16
+            return (crypto.cbc_encrypt(k, iv, sample[:nblk]) if nblk else b"") + sample[nblk:]
+
+        plain_sample = b"PLAINTEXT_AUDIO_SAMPLE_000000001"
+        cipher_sample = _enc_full(plain_sample, k_a, iv_a)
+        sinf_a = build_box("sinf", build_box("frma", b"mp4a"))
+        ftyp_ma = build_box("ftyp", b"M4A " + bytes(4) + b"M4A mp42isom")
+
+        def build_multi_audio(stsc_entry_count: int = 1) -> tuple[bytes, dict]:
+            # Track specs: (handler, entry_tag, sample_entry_payload, samples)
+            specs = [
+                (b"soun", b"mp4a", bytes(8), [plain_sample]),
+                (b"soun", b"drms", bytes(8) + sinf_a, [cipher_sample]),
+            ]
+
+            def make_moov(offsets: list[int]) -> tuple[bytes, dict]:
+                traks = bytearray()
+                marks: dict = {}
+                for idx, (handler, entry_tag, entry_payload, samples) in enumerate(specs):
+                    hdlr_payload = bytes(4) + bytes(4) + handler + bytes(12)
+                    hdlr = build_box("hdlr", hdlr_payload)
+                    sample_entry = build_box(entry_tag.decode("ascii"), entry_payload)
+                    stsd = build_box("stsd", bytes(4) + (1).to_bytes(4, "big") + sample_entry)
+                    stsz_payload = bytes(4) + bytes(4) + len(samples).to_bytes(4, "big")
+                    for smp in samples:
+                        stsz_payload += len(smp).to_bytes(4, "big")
+                    stsz = build_box("stsz", stsz_payload)
+                    if stsc_entry_count:
+                        stsc_payload = bytes(4) + (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + len(samples).to_bytes(4, "big") + (1).to_bytes(4, "big")
+                    else:
+                        stsc_payload = bytes(4) + (0).to_bytes(4, "big")
+                    stsc = build_box("stsc", stsc_payload)
+                    co_box = build_box("stco", bytes(4) + (1).to_bytes(4, "big") + offsets[idx].to_bytes(4, "big"))
+                    stbl = build_box("stbl", stsd + stsz + stsc + co_box)
+                    minf = build_box("minf", stbl)
+                    mdia = build_box("mdia", hdlr + minf)
+                    traks += build_box("trak", mdia)
+                return build_box("moov", bytes(traks)), marks
+
+            dummy_moov, _ = make_moov([0, 0])
+            mdat_start = len(ftyp_ma) + len(dummy_moov) + 8
+            offsets = [mdat_start, mdat_start + len(plain_sample)]
+            moov_real, _ = make_moov(offsets)
+            mdat = build_box("mdat", plain_sample + cipher_sample)
+            out = ftyp_ma + moov_real + mdat
+            # Locate the second track's entry/sinf tags and sample offsets.
+            def find_nth(data: bytes, needle: bytes, n: int) -> int:
+                pos = -1
+                for _ in range(n):
+                    pos = data.find(needle, pos + 1)
+                return pos
+            second_drms = find_nth(out, b"drms", 1)
+            first_sinf = find_nth(out, b"sinf", 1)
+            return out, {
+                "sampleOffsets": offsets,
+                "secondTypeOffset": second_drms,
+                "sinfTypeOffset": first_sinf,
+                "mdatStart": mdat_start,
+            }
+
+        multi_enc, multi_meta = build_multi_audio(1)
+        vm["mp4_classic"]["multiAudio"] = {
+            "enc": hx(multi_enc),
+            "key": hx(k_a),
+            "iv": hx(iv_a),
+            "plain": hx(plain_sample),
+            "cipher": hx(cipher_sample),
+            **multi_meta,
+        }
+        invalid_enc, invalid_meta = build_multi_audio(0)
+        vm["mp4_classic"]["invalidStsc"] = {
+            "enc": hx(invalid_enc),
+            "key": hx(k_a),
+            "iv": hx(iv_a),
         }
         vectors["classic_vms"] = vm
 
