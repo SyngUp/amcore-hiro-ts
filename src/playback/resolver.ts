@@ -24,6 +24,13 @@ import {
   type Loudness,
   type TencInfo,
 } from "../mp4/index.js";
+import {
+  deriveAssetKeys,
+  normalizeVideoQuality,
+  selectClassicAsset,
+  type ClassicAsset,
+  type TrackKeyMaterial,
+} from "../fairplay/classic.js";
 import { fetchDirectWithFallback, type HttpClient, type RouteTraceEntry } from "../net/http.js";
 import type { RadioAsset, RadioStationInfo } from "../radio.js";
 import { fromUtf8 } from "../util/bytes.js";
@@ -38,12 +45,22 @@ export interface PlaybackRequest {
   quality: string;
   /** Optional ordered fallback chain of quality tiers and/or `audio-*` group IDs (Hiro a46e638). */
   qualityPriority?: string[];
+  /** Requests the Classic music-video / video asset path when available. */
+  video?: boolean;
+  /** Video quality tier for Classic/MV assets ("best" | "1080p" | "720p" | "480p" | "sd"). */
+  videoQuality?: string;
   /** Marks speculative next-track prefetch so it yields priority to active playback. */
   ahead?: boolean;
   selector?: string;
   storefront?: string;
   signal?: AbortSignal;
   onTrace?: (entry: RouteTraceEntry) => void;
+}
+
+export interface ResolvedClassicStream {
+  asset: ClassicAsset;
+  assets: ClassicAsset[];
+  keysByTrack: Record<string, TrackKeyMaterial>;
 }
 
 export interface ResolvedStream {
@@ -77,6 +94,8 @@ export interface ResolvedStream {
   /** Live radio metadata and asset (for kind === "radio"). */
   radioStation?: RadioStationInfo;
   radioAsset?: RadioAsset;
+  /** Classic non-fragmented asset + per-track derived keys (music videos / legacy tracks). */
+  classic?: ResolvedClassicStream;
   metadata?: DispatchTrackMetadata;
 }
 
@@ -232,18 +251,86 @@ export class PlaybackResolver {
 
   private async resolveFairPlayTrack(req: PlaybackRequest): Promise<ResolvedStream> {
     const client = this.manager.client(req.selector);
-    const dispatch = await client.dispatch(req.id, { signal: req.signal, onTrace: req.onTrace });
+    const dispatch = await client.dispatch(req.id, {
+      signal: req.signal,
+      onTrace: req.onTrace,
+      bootstrap: req.video ? true : undefined,
+    });
+
+    const classicAssets = dispatch.classicAssets ?? [];
+    let wantsClassic = classicAssets.length > 0 && (req.video === true || !dispatch.hlsUrl);
+    if (wantsClassic && req.video === true) {
+      try {
+        normalizeVideoQuality(req.videoQuality ?? "best");
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+        wantsClassic = false;
+      }
+    }
+    let classicAsset: ClassicAsset | null = null;
+    if (wantsClassic) {
+      const preferVideo = req.video === true || classicAssets.some((a) => a.isVideo);
+      try {
+        classicAsset = selectClassicAsset(classicAssets, {
+          videoQuality: req.videoQuality ?? "best",
+          preferVideo,
+        });
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+      }
+    }
+    if (classicAsset) {
+      const asset = classicAsset;
+      let keysByTrack: Record<string, TrackKeyMaterial> | null = null;
+      try {
+        keysByTrack = deriveAssetKeys(asset.sinfs, {
+          isVideo: asset.isVideo,
+          includeSubtitles: true,
+          seedContext: client.classicSeedContext,
+        });
+      } catch (err) {
+        if (!dispatch.hlsUrl) throw err;
+      }
+      if (keysByTrack) {
+      const meta = asset.metadata;
+      const numMeta = (key: string): number | undefined => {
+        const v = meta[key];
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "bigint") return Number(v);
+        return undefined;
+      };
+      const durationMs = numMeta("duration");
+      const sampleRate = numMeta("sampleRate") ?? (asset.isVideo ? 48_000 : 44_100);
+      const bitDepth = numMeta("bitDepth") ?? 16;
+      const bitRate = numMeta("bitRate") ?? 0;
+      return {
+        kind: req.kind,
+        id: req.id,
+        quality: asset.flavor || req.videoQuality || "classic",
+        codec: asset.isVideo ? "avc1" : "mp4a",
+        sampleRate,
+        bitDepth,
+        bitRate,
+        atmos: false,
+        noAtmos: false,
+        durationSec: durationMs ? durationMs / 1000 : 0,
+        fpsCertUrl: dispatch.fpsCertUrl,
+        metadata: dispatch.metadata,
+        classic: { asset, assets: classicAssets, keysByTrack },
+      };
+      }
+    }
 
     const masterResp = await fetchDirectWithFallback({
       label: "master.m3u8",
-      url: dispatch.masterUrl,
+      url: dispatch.hlsUrl ?? dispatch.masterUrl,
       directHttp: this.directHttp,
       fallbackHttp: client.http,
       fallbackHeaders: { "User-Agent": client.userAgent },
       signal: req.signal,
       onTrace: req.onTrace,
     });
-    const variants = parseAudioMaster(fromUtf8(masterResp.body), dispatch.masterUrl);
+    const variants = parseAudioMaster(fromUtf8(masterResp.body), dispatch.hlsUrl ?? dispatch.masterUrl);
     const ask = parseQualityAsk(req.quality);
     const priorityChain =
       req.qualityPriority && req.qualityPriority.length > 0

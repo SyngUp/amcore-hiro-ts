@@ -14,3 +14,4 @@ export * from "./tags.js";
 export * from "./decrypt.js";
 export * from "./mux.js";
 export * from "./progressive.js";
+export * from "./classic.js";

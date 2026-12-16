@@ -16,7 +16,11 @@ export function machineID18FromGUID(guid: string): Uint8Array {
 export const SYNC_TYPE_TRACK = 302;
 export const SYNC_TYPE_LEASE = 308;
 export const SBSYNC_PACKET_LEN = 708;
+export const SBSYNC_BOOTSTRAP_PACKET_LEN = 628;
 const SBSYNC_PLAINTEXT_LEN = 672;
+const SBSYNC_BOOTSTRAP_PLAINTEXT_LEN = 592;
+export const FSI_EXPIRY_WINDOW_SECONDS = 30 * 86400;
+const PROV_BLOB_DEFAULT_LEN = 103;
 const header4 = Uint8Array.from([0x04, 0x02, 0x00, 0x01]);
 const macKeyMask20 = Uint8Array.from([0x29,0x8b,0x81,0xfb,0xf2,0x21,0x8c,0xfd,0xf4,0xda,0xfd,0x4f,0x09,0x99,0x0e,0xa5,0xc6,0x7a,0x26,0xc1]);
 const wb3MasterKey = Uint8Array.from([0x7a,0x95,0x7c,0x7b,0xca,0x06,0xe4,0x62,0x2d,0x6c,0xea,0xaa,0xc9,0x39,0xc6,0x90]);
@@ -26,28 +30,68 @@ const tlv3Const0 = new Uint8Array(4);
 const tlv4Version = Uint8Array.from([0x01,0x49,0,0]);
 const tlv12Const = Uint8Array.from([0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0]);
 const tlv13Const = Uint8Array.from([0,0,0,1,0,0,0,0,5,0,0,2]);
+const bootstrapTlv10 = Uint8Array.from([0,0,0,0,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+const bootstrapTlv13 = new Uint8Array(4);
 
-const tlvSpecs = [
-  { name: "sync_type", tag: Uint8Array.from([0x0f,0xce,0x65,0x14,0xf2,0xff,0x48,0x60]), paddedLen: 16 },
-  { name: "dsid", tag: Uint8Array.from([0x8e,0x33,0x8e,0xd8,0xf2,0x5c,0x1c,0xa1]), paddedLen: 16 },
-  { name: "const_42", tag: Uint8Array.from([0x5f,0xca,0xc2,0xce,0x0b,0x03,0xac,0x4a]), paddedLen: 16 },
-  { name: "const_0", tag: Uint8Array.from([0x31,0xae,0xc4,0x9c,0x4e,0x24,0xb1,0x22]), paddedLen: 16 },
-  { name: "version_0149", tag: Uint8Array.from([0x99,0x1c,0xf0,0x4a,0xdd,0xdb,0x79,0x3e]), paddedLen: 16 },
-  { name: "unix_ts", tag: Uint8Array.from([0x19,0x12,0x44,0xa8,0x20,0x46,0x60,0x3d]), paddedLen: 16 },
-  { name: "in_payload_60", tag: Uint8Array.from([0x7c,0xec,0x55,0x8d,0x74,0x1c,0xf3,0xf5]), paddedLen: 64 },
-  { name: "nonce_4b", tag: Uint8Array.from([0x2c,0x23,0xca,0xc3,0xac,0x54,0x1d,0x05]), paddedLen: 16 },
-  { name: "token_48b", tag: Uint8Array.from([0x9c,0x89,0xd5,0x89,0x22,0x4c,0x9b,0x38]), paddedLen: 64 },
-  { name: "field_16b", tag: Uint8Array.from([0x55,0x81,0xca,0xa1,0xd0,0xa8,0x45,0xb3]), paddedLen: 32 },
-  { name: "prov_blob_103", tag: Uint8Array.from([0x8a,0xe0,0x76,0xc3,0xbc,0xdf,0xd5,0xd8]), paddedLen: 112 },
-  { name: "fsi_expiry", tag: Uint8Array.from([0x38,0xed,0x59,0x84,0xca,0x76,0x52,0x9d]), paddedLen: 16 },
-  { name: "const_16b", tag: Uint8Array.from([0xc4,0x82,0x73,0x00,0x0e,0x5f,0x48,0x95]), paddedLen: 32 },
-  { name: "const_12b", tag: Uint8Array.from([0xbd,0xc3,0x67,0x84,0x3c,0xf5,0x68,0x53]), paddedLen: 16 },
+export const SBSYNC_TLV_TAGS = [
+  { name: "sync_type", tag: Uint8Array.from([0x0f,0xce,0x65,0x14,0xf2,0xff,0x48,0x60]), paddedLen: 16, defaultValLen: 4 },
+  { name: "dsid", tag: Uint8Array.from([0x8e,0x33,0x8e,0xd8,0xf2,0x5c,0x1c,0xa1]), paddedLen: 16, defaultValLen: 8 },
+  { name: "const_42", tag: Uint8Array.from([0x5f,0xca,0xc2,0xce,0x0b,0x03,0xac,0x4a]), paddedLen: 16, defaultValLen: 4 },
+  { name: "const_0", tag: Uint8Array.from([0x31,0xae,0xc4,0x9c,0x4e,0x24,0xb1,0x22]), paddedLen: 16, defaultValLen: 4 },
+  { name: "version_0149", tag: Uint8Array.from([0x99,0x1c,0xf0,0x4a,0xdd,0xdb,0x79,0x3e]), paddedLen: 16, defaultValLen: 4 },
+  { name: "unix_ts", tag: Uint8Array.from([0x19,0x12,0x44,0xa8,0x20,0x46,0x60,0x3d]), paddedLen: 16, defaultValLen: 8 },
+  { name: "in_payload_60", tag: Uint8Array.from([0x7c,0xec,0x55,0x8d,0x74,0x1c,0xf3,0xf5]), paddedLen: 64, defaultValLen: 60 },
+  { name: "nonce_4b", tag: Uint8Array.from([0x2c,0x23,0xca,0xc3,0xac,0x54,0x1d,0x05]), paddedLen: 16, defaultValLen: 4 },
+  { name: "token_48b", tag: Uint8Array.from([0x9c,0x89,0xd5,0x89,0x22,0x4c,0x9b,0x38]), paddedLen: 64, defaultValLen: 48 },
+  { name: "field_16b", tag: Uint8Array.from([0x55,0x81,0xca,0xa1,0xd0,0xa8,0x45,0xb3]), paddedLen: 32, defaultValLen: 16 },
+  { name: "prov_blob_103", tag: Uint8Array.from([0x8a,0xe0,0x76,0xc3,0xbc,0xdf,0xd5,0xd8]), paddedLen: 112, defaultValLen: 103 },
+  { name: "fsi_expiry", tag: Uint8Array.from([0x38,0xed,0x59,0x84,0xca,0x76,0x52,0x9d]), paddedLen: 16, defaultValLen: 8 },
+  { name: "const_16b", tag: Uint8Array.from([0xc4,0x82,0x73,0x00,0x0e,0x5f,0x48,0x95]), paddedLen: 32, defaultValLen: 16 },
+  { name: "const_12b", tag: Uint8Array.from([0xbd,0xc3,0x67,0x84,0x3c,0xf5,0x68,0x53]), paddedLen: 16, defaultValLen: 12 },
 ] as const;
 
-function deriveSBSyncKeys(context12: Uint8Array, dsid: bigint, machineID18: Uint8Array): { h20: Uint8Array; macKey: Uint8Array; rawK16: Uint8Array } {
-  if (context12.length !== 12 || machineID18.length !== 18) throw new Error("sbsync key inputs have invalid lengths");
+export interface SBSyncPlaintextOptions {
+  timestamp?: number;
+  nonce4?: Uint8Array;
+  tlv8?: Uint8Array;
+  tlv9?: Uint8Array;
+  tlv10?: Uint8Array;
+  tlv11?: Uint8Array;
+  tlv12?: Uint8Array;
+  tlv13?: Uint8Array;
+  tlvPads?: Uint8Array[];
+}
+
+export interface SBSyncOptions extends SBSyncPlaintextOptions {
+  bootstrap?: boolean;
+  context?: Uint8Array;
+}
+
+export interface SBSyncDecryptResult {
+  headerOk: boolean;
+  macOk: boolean;
+  context: Uint8Array;
+  h20: Uint8Array;
+  macKey: Uint8Array;
+  rawK16: Uint8Array;
+  plaintext: Uint8Array;
+  tlvs: Array<{
+    idx: number;
+    name: string;
+    tagOk: boolean;
+    plenOk: boolean;
+    vlenDefaultOk: boolean;
+    plen: number;
+    vlen: number;
+    val: Uint8Array;
+    pad: Uint8Array;
+  }>;
+}
+
+function deriveSBSyncKeys(context12: Uint8Array, dsid: bigint, machineID18: Uint8Array, header: Uint8Array = header4): { h20: Uint8Array; macKey: Uint8Array; rawK16: Uint8Array } {
+  if (header.length !== 4 || context12.length !== 12 || machineID18.length !== 18) throw new Error("sbsync key inputs have invalid lengths");
   const msg = new Uint8Array(42);
-  msg.set(header4, 0);
+  msg.set(header, 0);
   msg.set(machineID18, 4);
   putU64be(msg, 22, dsid);
   msg.set(context12, 30);
@@ -57,41 +101,190 @@ function deriveSBSyncKeys(context12: Uint8Array, dsid: bigint, machineID18: Uint
   return { h20, macKey, rawK16 };
 }
 
-/** Generate the exact 708-byte sbsync packet used by subPlaybackDispatch. */
-export function generateSBSync(dsid: bigint, syncType: number, in60: Uint8Array, machineID18: Uint8Array, rand: RandomSource = cryptoRandom, nowSec = Math.floor(Date.now() / 1000)): Uint8Array {
+function u32beBytes(v: number): Uint8Array {
+  const b = new Uint8Array(4);
+  putU32be(b, 0, v >>> 0);
+  return b;
+}
+function u64beBytes(v: bigint | number): Uint8Array {
+  const b = new Uint8Array(8);
+  putU64be(b, 0, BigInt(v));
+  return b;
+}
+
+export function buildSBSyncPlaintext(
+  dsid: bigint,
+  syncType: number,
+  in60: Uint8Array,
+  bootstrap: boolean,
+  rand: RandomSource,
+  opts: SBSyncPlaintextOptions = {},
+): Uint8Array {
   if (in60.length !== 60) throw new Error(`sbsync in60 must be 60 bytes, got ${in60.length}`);
-  if (machineID18.length !== 18) throw new Error(`sbsync machine id must be 18 bytes, got ${machineID18.length}`);
-  const ctx = rand(12);
-  const nonce4 = rand(4);
-  const token48 = rand(48);
-  const prov103 = rand(103);
-  const expiry = syncType === 303 ? nowSec : nowSec + 30 * 86400;
-  const u32 = (v: number) => { const b = new Uint8Array(4); putU32be(b, 0, v >>> 0); return b; };
-  const u64 = (v: bigint | number) => { const b = new Uint8Array(8); putU64be(b, 0, BigInt(v)); return b; };
-  const t9 = new Uint8Array(16); putU64be(t9, 8, BigInt(nowSec));
-  const t11 = u64(expiry);
-  const values = [u32(syncType), u64(dsid), tlv2Const42, tlv3Const0, tlv4Version, u64(nowSec), in60, nonce4, token48, t9, prov103, t11, tlv12Const, tlv13Const];
+  const ts = opts.timestamp ?? Math.floor(Date.now() / 1000);
+  const nonce4 = opts.nonce4 ?? rand(4);
+  const tlv8 = opts.tlv8 ?? rand(48);
+  if (nonce4.length !== 4) throw new Error(`nonce4 must be 4 bytes, got ${nonce4.length}`);
+  if (tlv8.length !== 48) throw new Error(`tlv8 must be 48 bytes, got ${tlv8.length}`);
+  let values: Uint8Array[];
+  if (bootstrap) {
+    values = [
+      u32beBytes(syncType), u64beBytes(dsid), tlv2Const42, tlv3Const0, tlv4Version,
+      u64beBytes(ts), in60, nonce4, tlv8, new Uint8Array(16), bootstrapTlv10,
+      new Uint8Array(8), tlv12Const, bootstrapTlv13,
+    ];
+  } else {
+    const tlv9 = opts.tlv9 ?? (() => {
+      const b = new Uint8Array(16);
+      putU64be(b, 8, BigInt(ts));
+      return b;
+    })();
+    const tlv10 = opts.tlv10 ?? rand(PROV_BLOB_DEFAULT_LEN);
+    const expiry = syncType === 303 ? ts : ts + FSI_EXPIRY_WINDOW_SECONDS;
+    const tlv11 = opts.tlv11 ?? u64beBytes(expiry);
+    const tlv12 = opts.tlv12 ?? tlv12Const;
+    const tlv13 = opts.tlv13 ?? tlv13Const;
+    if (tlv9.length !== 16) throw new Error(`tlv9 must be 16 bytes, got ${tlv9.length}`);
+    if (tlv10.length < 1 || tlv10.length > 112) throw new Error(`tlv10 length must be in 1..112, got ${tlv10.length}`);
+    if (tlv11.length !== 8) throw new Error(`tlv11 must be 8 bytes, got ${tlv11.length}`);
+    if (tlv12.length !== 16) throw new Error(`tlv12 must be 16 bytes, got ${tlv12.length}`);
+    if (tlv13.length < 1 || tlv13.length > 16) throw new Error(`tlv13 length must be in 1..16, got ${tlv13.length}`);
+    values = [
+      u32beBytes(syncType), u64beBytes(dsid), tlv2Const42, tlv3Const0, tlv4Version,
+      u64beBytes(ts), in60, nonce4, tlv8, tlv9, tlv10, tlv11, tlv12, tlv13,
+    ];
+  }
+  if (opts.tlvPads && opts.tlvPads.length !== 14) throw new Error(`tlv_pads must have 14 entries, got ${opts.tlvPads.length}`);
   const parts: Uint8Array[] = [];
-  for (let i = 0; i < tlvSpecs.length; i++) {
-    const spec = tlvSpecs[i]!;
+  for (let i = 0; i < SBSYNC_TLV_TAGS.length; i++) {
+    const spec = SBSYNC_TLV_TAGS[i]!;
     const val = values[i]!;
-    if (val.length > spec.paddedLen) throw new Error(`sbsync TLV ${spec.name} too long`);
+    const plen = bootstrap && i === 10 ? 32 : spec.paddedLen;
+    const padLen = plen - val.length;
+    if (padLen < 0) throw new Error(`sbsync TLV #${i} value length ${val.length} exceeds plen ${plen}`);
+    let pad: Uint8Array;
+    if (opts.tlvPads) {
+      pad = opts.tlvPads[i]!;
+      if (pad.length !== padLen) throw new Error(`sbsync TLV #${i} pad length mismatch: expected ${padLen}, got ${pad.length}`);
+    } else {
+      pad = rand(padLen);
+    }
     const hdr = new Uint8Array(16);
     hdr.set(spec.tag, 0);
-    putU32be(hdr, 8, spec.paddedLen);
+    putU32be(hdr, 8, plen);
     putU32be(hdr, 12, val.length);
-    parts.push(hdr, val, rand(spec.paddedLen - val.length));
+    parts.push(hdr, val, pad);
   }
   const plain = concat(...parts);
-  if (plain.length !== SBSYNC_PLAINTEXT_LEN) throw new Error(`sbsync internal plaintext length ${plain.length}`);
-  const { macKey, rawK16 } = deriveSBSyncKeys(ctx, dsid, machineID18);
-  const ct672 = aesCbcEncrypt(rawK16, innerIV16, plain);
-  const pkt = new Uint8Array(SBSYNC_PACKET_LEN);
-  pkt.set(header4, 0);
-  pkt.set(ctx, 4);
-  pkt.set(ct672, 16);
-  pkt.set(hmacSha1(macKey, pkt.subarray(0, 688)), 688);
+  const expected = bootstrap ? SBSYNC_BOOTSTRAP_PLAINTEXT_LEN : SBSYNC_PLAINTEXT_LEN;
+  if (plain.length !== expected) throw new Error(`sbsync internal plaintext length ${plain.length}`);
+  return plain;
+}
+
+export function sealSBSync(plain: Uint8Array, dsid: bigint, machineID18: Uint8Array, context: Uint8Array): Uint8Array {
+  if (context.length !== 12) throw new Error(`context must be 12 bytes, got ${context.length}`);
+  if (plain.length % 16 !== 0) throw new Error(`sbsync plaintext must be 16-byte aligned, got ${plain.length}`);
+  const { macKey, rawK16 } = deriveSBSyncKeys(context, dsid, machineID18);
+  const ct = aesCbcEncrypt(rawK16, innerIV16, plain);
+  const body = concat(header4, context, ct);
+  return concat(body, hmacSha1(macKey, body));
+}
+
+/** Generate the 708-byte sbsync packet (or 628-byte bootstrap packet via opts.bootstrap). */
+export function generateSBSync(
+  dsid: bigint,
+  syncType: number,
+  in60: Uint8Array,
+  machineID18: Uint8Array,
+  rand: RandomSource = cryptoRandom,
+  nowSec = Math.floor(Date.now() / 1000),
+  opts: SBSyncOptions = {},
+): Uint8Array {
+  if (machineID18.length !== 18) throw new Error(`sbsync machine id must be 18 bytes, got ${machineID18.length}`);
+  const context = opts.context ?? rand(12);
+  const bootstrap = Boolean(opts.bootstrap);
+  const plain = buildSBSyncPlaintext(dsid, syncType, in60, bootstrap, rand, {
+    ...opts,
+    timestamp: opts.timestamp ?? nowSec,
+  });
+  const pkt = sealSBSync(plain, dsid, machineID18, context);
+  const expected = bootstrap ? SBSYNC_BOOTSTRAP_PACKET_LEN : SBSYNC_PACKET_LEN;
+  if (pkt.length !== expected) throw new Error(`sbsync packet length ${pkt.length} != ${expected}`);
   return pkt;
+}
+
+function parsePlaintextTlvs(plain: Uint8Array, bootstrap: boolean): SBSyncDecryptResult["tlvs"] {
+  const expectedLen = bootstrap ? SBSYNC_BOOTSTRAP_PLAINTEXT_LEN : SBSYNC_PLAINTEXT_LEN;
+  if (plain.length !== expectedLen) throw new Error(`plaintext must be ${expectedLen} bytes, got ${plain.length}`);
+  const out: SBSyncDecryptResult["tlvs"] = [];
+  let off = 0;
+  for (let idx = 0; idx < SBSYNC_TLV_TAGS.length; idx++) {
+    const spec = SBSYNC_TLV_TAGS[idx]!;
+    if (off + 16 > plain.length) throw new Error(`TLV #${idx} header exceeds ${plain.length}B plaintext at offset ${off}`);
+    const tag = plain.slice(off, off + 8);
+    const plen = u32be(plain, off + 8);
+    const vlen = u32be(plain, off + 12);
+    if (vlen > plen || off + 16 + plen > plain.length) throw new Error(`TLV #${idx} invalid lengths plen=${plen} vlen=${vlen} at offset ${off}`);
+    const val = plain.slice(off + 16, off + 16 + vlen);
+    const pad = plain.slice(off + 16 + vlen, off + 16 + plen);
+    const expPlen = bootstrap && idx === 10 ? 32 : spec.paddedLen;
+    let expVlen: number = spec.defaultValLen;
+    if (bootstrap) {
+      if (idx === 10) expVlen = bootstrapTlv10.length;
+      else if (idx === 13) expVlen = bootstrapTlv13.length;
+    }
+    out.push({
+      idx,
+      name: spec.name,
+      tagOk: equal(tag, spec.tag),
+      plenOk: plen === expPlen,
+      vlenDefaultOk: vlen === expVlen,
+      plen,
+      vlen,
+      val,
+      pad,
+    });
+    off += 16 + plen;
+  }
+  if (off !== plain.length) throw new Error(`TLV total offset mismatch: ${off}`);
+  return out;
+}
+
+export function parseSBSyncPlaintext(plain: Uint8Array, bootstrap: boolean): SBSyncDecryptResult["tlvs"] {
+  return parsePlaintextTlvs(plain, bootstrap);
+}
+
+/** Verify MAC (if valid) and decrypt a 628/708-byte sbsync packet. */
+export function decryptSBSync(pkt: Uint8Array, dsid: bigint, machineID18: Uint8Array): SBSyncDecryptResult {
+  if (pkt.length !== SBSYNC_PACKET_LEN && pkt.length !== SBSYNC_BOOTSTRAP_PACKET_LEN) {
+    throw new Error(`sbsync packet must be 628 or 708 bytes, got ${pkt.length}`);
+  }
+  const bootstrap = pkt.length === SBSYNC_BOOTSTRAP_PACKET_LEN;
+  const hdr = pkt.slice(0, 4);
+  const context = pkt.slice(4, 16);
+  const ct = pkt.slice(16, pkt.length - 20);
+  const mac20 = pkt.slice(pkt.length - 20);
+  const { h20, macKey, rawK16 } = deriveSBSyncKeys(context, dsid, machineID18, hdr);
+  const expMac = hmacSha1(macKey, pkt.slice(0, pkt.length - 20));
+  const macOk = equal(expMac, mac20);
+  const plaintext = aesCbcDecrypt(rawK16, innerIV16, ct);
+  let tlvs: SBSyncDecryptResult["tlvs"] = [];
+  try {
+    tlvs = parsePlaintextTlvs(plaintext, bootstrap);
+  } catch {
+    if (macOk) throw new Error("sbsync plaintext could not be parsed despite valid MAC");
+    tlvs = [];
+  }
+  return {
+    headerOk: equal(hdr, header4),
+    macOk,
+    context,
+    h20,
+    macKey,
+    rawK16,
+    plaintext,
+    tlvs,
+  };
 }
 
 // ---------------- SPC / session-key ----------------
@@ -145,6 +338,19 @@ export interface SessionKeyParts {
   dask: Uint8Array;
 }
 
+export function deriveHuFromConfig(
+  configHex?: string | null,
+  serialBytes?: Uint8Array,
+): Uint8Array {
+  if (serialBytes) return sha1(serialBytes);
+  if (configHex) {
+    let cleaned = configHex.trim().toLowerCase();
+    if (cleaned.startsWith("0x")) cleaned = cleaned.slice(2);
+    return sha1(utf8(cleaned.toUpperCase()));
+  }
+  return sha1(utf8("0123456789ABCDEF"));
+}
+
 export function buildSessionKeyR1(r2: Uint8Array, rand: RandomSource = cryptoRandom): SessionKeyParts {
   const sk = rand(16);
   const hu = sha1(utf8("0123456789ABCDEF"));
@@ -155,6 +361,45 @@ export function buildSessionKeyR1(r2: Uint8Array, rand: RandomSource = cryptoRan
   const pt96 = concat(sk, hu, r1, integrity);
   const ct96 = aesCbcEncrypt(dask, iv, pt96);
   return { sk, hu, r1, integrity, sessionKeyR1: concat(iv, ct96), dask };
+}
+
+export interface VerifySessionKeyR1Result {
+  valid: boolean;
+  daskHex: string;
+  skHex: string;
+  huHex: string;
+  r1Hex: string;
+  integrityDecryptedHex: string;
+}
+
+export function verifySessionKeyR1(
+  r2: Uint8Array,
+  sessionKeyR1: Uint8Array,
+  integrity: Uint8Array,
+): VerifySessionKeyR1Result {
+  if (sessionKeyR1.length !== 112) {
+    throw new Error(`SessionKeyR1 must be 112 bytes, got ${sessionKeyR1.length}`);
+  }
+  if (integrity.length !== 16) {
+    throw new Error(`SessionKeyR1Integrity must be 16 bytes, got ${integrity.length}`);
+  }
+  const dask = dFunc(r2);
+  const iv = sessionKeyR1.slice(0, 16);
+  const ct = sessionKeyR1.slice(16, 112);
+  const pt = aesCbcDecrypt(dask, iv, ct);
+  const hex = (b: Uint8Array) => {
+    let out = "";
+    for (const v of b) out += v.toString(16).padStart(2, "0");
+    return out;
+  };
+  return {
+    valid: equal(pt.subarray(80, 96), integrity),
+    daskHex: hex(dask),
+    skHex: hex(pt.subarray(0, 16)),
+    huHex: hex(pt.subarray(16, 36)),
+    r1Hex: hex(pt.subarray(36, 80)),
+    integrityDecryptedHex: hex(pt.subarray(80, 96)),
+  };
 }
 
 // TLLV tags.
@@ -178,7 +423,16 @@ export const Tag = {
   SessionKeyR1Integrity: 0xB349D4809E910687n,
   SessionKeyR1: 0x3D1A10B8BFFAC2ECn,
   R2: 0x71B5595AC1521133n,
-  SupportedKeyFormats: 0x8D8E84FA5CC35EB7n,
+  SupportedKeyFormats: 0x8D8E84FA6CC35EB7n,
+  KextDenyList: 0x70ECA6573388E329n,
+  DeviceIdentity: 0x94C17CD676C69B59n,
+  SessionKeyR1V3: 0x697AF6213858562Fn,
+  R2V3: 0xDB30B89DCB5834B3n,
+  WindowsExtContext: 0xC7C67FDBAF10FB7En,
+  WindowsExtFlags: 0xCDE1413EB749A58Cn,
+  MacosPlatformExt: 0x44D4A37A8E2A749En,
+  AppleSiliconAttestation: 0x43EFAE046D5449A5n,
+  AppleSiliconChipId: 0x756440E240499F70n,
 } as const;
 const baseSemanticTags: readonly bigint[] = [
   Tag.SecurityLevelReport,
@@ -207,10 +461,40 @@ export interface SpcTllvOptions {
   protocolVersionUsed?: number;
   protocolVersionsSupported?: number[];
   capabilities?: bigint;
+  capabilitiesHigh?: bigint;
   securityLevel?: bigint;
+  securityLevelKdl?: number;
   deviceType?: bigint;
+  deviceOsVersion?: number;
+  deviceClass?: number;
   streamingIndicator?: bigint;
   supportedKeyFormats?: bigint[];
+  kextDenyListVersion?: number;
+  windowsExtFlags?: number;
+  windowsExtContext?: Uint8Array;
+  extDeviceAuth?: Uint8Array;
+  deviceIdentity?: Uint8Array;
+  r2V3?: Uint8Array;
+  skR1V3?: Uint8Array;
+  macosPlatformExt?: Uint8Array;
+  appleSiliconAttestation?: Uint8Array;
+  appleSiliconChipId?: Uint8Array;
+}
+
+export const WINDOWS_EXT_CONTEXT_MAGIC = 0x87E5AC08;
+
+export function encodeWindowsExtContextValue(
+  valueU64: bigint | number,
+  opts: { magic?: number; reserved?: number; trailing?: Uint8Array } = {},
+): Uint8Array {
+  const tail = opts.trailing ?? new Uint8Array(0);
+  const out = new Uint8Array(20 + tail.length);
+  putU32be(out, 0, (opts.magic ?? WINDOWS_EXT_CONTEXT_MAGIC) >>> 0);
+  putU32be(out, 4, (opts.reserved ?? 0) >>> 0);
+  putU64be(out, 8, BigInt(valueU64));
+  putU32be(out, 16, tail.length >>> 0);
+  out.set(tail, 20);
+  return out;
 }
 const align16Min = (n: number) => n === 0 ? 16 : (n + 15) & ~15;
 
@@ -319,6 +603,9 @@ export function buildTLLVStream(
   if (tllvOptions?.securityLevel !== undefined) {
     putU64be(secLevelBuf, 8, tllvOptions.securityLevel);
   }
+  if (tllvOptions?.securityLevelKdl !== undefined) {
+    putU32be(secLevelBuf, 16, tllvOptions.securityLevelKdl >>> 0);
+  }
   const protoUsed = u32b(tllvOptions?.protocolVersionUsed ?? 1);
   const protoSupported =
     tllvOptions?.protocolVersionsSupported && tllvOptions.protocolVersionsSupported.length > 0
@@ -327,14 +614,19 @@ export function buildTLLVStream(
   const streamingInd =
     tllvOptions?.streamingIndicator !== undefined ? u64b(tllvOptions.streamingIndicator) : rand(8);
   const clientCaps =
-    tllvOptions?.capabilities !== undefined
-      ? concat(u64b(0), u64b(tllvOptions.capabilities))
+    tllvOptions?.capabilities !== undefined || tllvOptions?.capabilitiesHigh !== undefined
+      ? concat(u64b(tllvOptions.capabilitiesHigh ?? 0n), u64b(tllvOptions.capabilities ?? 0x5fn))
       : constClientCapabilities();
   const devInfo =
     tllvOptions?.deviceType !== undefined
-      ? concat(u64b(0x61F568A4799CEF9Bn), u64b(tllvOptions.deviceType))
+      ? concat(
+          u64b(tllvOptions.deviceType),
+          u32b(tllvOptions.deviceOsVersion ?? 0),
+          u32b(tllvOptions.deviceClass ?? 1),
+        )
       : constDeviceInfo();
 
+  const extDeviceAuthValue = tllvOptions?.extDeviceAuth ?? extAuthBlock;
   const values = new Map<bigint, Uint8Array>([
     [Tag.SecurityLevelReport, secLevelBuf],
     [Tag.AntiReplaySeed, antiReplay],
@@ -343,7 +635,7 @@ export function buildTLLVStream(
     [Tag.ProtocolVersionUsed, protoUsed],
     [Tag.ProtocolVersionsSupported, protoSupported],
     [Tag.ExtClientVersion, constExtClientVersion()],
-    [Tag.ExtDeviceAuthBlock, extAuthBlock],
+    [Tag.ExtDeviceAuthBlock, extDeviceAuthValue],
     [Tag.ReturnRequest, concat(...rrValParts)],
     [Tag.StreamingIndicator, streamingInd],
     [Tag.ExtBuildCapability, constExtBuildCapability()],
@@ -356,14 +648,74 @@ export function buildTLLVStream(
     [Tag.SessionKeyR1, skr1],
     [Tag.R2, r2],
   ]);
+  const insertions = new Map<bigint, Uint8Array[]>();
+  const insertAfter = (anchor: bigint, tag: bigint, value: Uint8Array) => {
+    const list = insertions.get(anchor) ?? [];
+    list.push(packTLLV(tag, value, rand));
+    insertions.set(anchor, list);
+  };
+  if (tllvOptions?.supportedKeyFormats && tllvOptions.supportedKeyFormats.length > 0) {
+    const formats = tllvOptions.supportedKeyFormats;
+    insertAfter(
+      Tag.SecurityLevelReport,
+      Tag.SupportedKeyFormats,
+      concat(
+        u32b(1),
+        u32b(0),
+        u32b(formats.length),
+        ...formats.map(u64b),
+      ),
+    );
+  }
+  if (tllvOptions?.windowsExtContext) {
+    if (tllvOptions.windowsExtContext.length === 0) throw new Error("windows_ext_context must not be empty");
+    insertAfter(Tag.OfflineSync, Tag.WindowsExtContext, tllvOptions.windowsExtContext);
+  }
+  if (tllvOptions?.deviceIdentity) {
+    if (tllvOptions.deviceIdentity.length === 0) throw new Error("device_identity must not be empty");
+    insertAfter(Tag.DeviceInfo, Tag.DeviceIdentity, tllvOptions.deviceIdentity);
+  }
+  if (tllvOptions?.kextDenyListVersion !== undefined) {
+    insertAfter(Tag.DeviceInfo, Tag.KextDenyList, u32b(tllvOptions.kextDenyListVersion));
+  }
+  if (tllvOptions?.windowsExtFlags !== undefined) {
+    insertAfter(Tag.DeviceInfo, Tag.WindowsExtFlags, u32b(tllvOptions.windowsExtFlags));
+  }
+  if (tllvOptions?.macosPlatformExt) {
+    if (tllvOptions.macosPlatformExt.length !== 8) throw new Error("macos_platform_ext must be 8 bytes");
+    insertAfter(Tag.DeviceInfo, Tag.MacosPlatformExt, tllvOptions.macosPlatformExt);
+  }
+  if (tllvOptions?.appleSiliconAttestation) {
+    if (tllvOptions.appleSiliconAttestation.length === 0) {
+      throw new Error("apple_silicon_attestation must not be empty");
+    }
+    insertAfter(Tag.DeviceInfo, Tag.AppleSiliconAttestation, tllvOptions.appleSiliconAttestation);
+  }
+  if (tllvOptions?.appleSiliconChipId) {
+    if (tllvOptions.appleSiliconChipId.length !== 28) {
+      throw new Error("apple_silicon_chip_id must be 28 bytes");
+    }
+    insertAfter(Tag.DeviceInfo, Tag.AppleSiliconChipId, tllvOptions.appleSiliconChipId);
+  }
+  if (tllvOptions?.r2V3) {
+    if (tllvOptions.r2V3.length < 1 || tllvOptions.r2V3.length > 64) {
+      throw new Error("r2_v3 length must be between 1 and 64 bytes");
+    }
+    insertAfter(Tag.R2, Tag.R2V3, tllvOptions.r2V3);
+  }
+  if (tllvOptions?.skR1V3) {
+    if (tllvOptions.skR1V3.length < 1 || tllvOptions.skR1V3.length > 256) {
+      throw new Error("sk_r1_v3 length must be between 1 and 256 bytes");
+    }
+    insertAfter(Tag.R2, Tag.SessionKeyR1V3, tllvOptions.skR1V3);
+  }
   const out: Uint8Array[] = [];
   baseSemanticTags.forEach((tag, idx) => {
     if (idx === 8) out.push(...gapBlocks);
     out.push(packTLLV(tag, values.get(tag)!, rand));
+    const ins = insertions.get(tag);
+    if (ins) out.push(...ins);
   });
-  if (tllvOptions?.supportedKeyFormats && tllvOptions.supportedKeyFormats.length > 0) {
-    out.push(packTLLV(Tag.SupportedKeyFormats, concat(...tllvOptions.supportedKeyFormats.map(u64b)), rand));
-  }
   const stream = concat(...out);
   if (stream.length % 16) throw new Error("internal TLLV alignment error");
   return { stream, antiReplaySeed: antiReplay };

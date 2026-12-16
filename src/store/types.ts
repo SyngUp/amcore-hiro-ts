@@ -7,7 +7,7 @@ export interface AdiStateJSON {
   secondary: string;
   encrypted_seed: string;
   extra_data: string;
-  option?: number | null;
+  option?: number | string | null;
   dsid?: number;
   hardware_id?: string;
   machine_id?: string;
