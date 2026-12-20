@@ -84,6 +84,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
     "check:dag": "node scripts/check-dag.mjs",
     "test": "vitest run",
     "goldens": "bash goldens/gen.sh",

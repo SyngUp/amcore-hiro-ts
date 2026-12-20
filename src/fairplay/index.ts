@@ -5,6 +5,7 @@ export * from "./classic.js";
 export * from "./device-auth.js";
 export * from "./movieid.js";
 export * from "./ckc.js";
+export * from "./template.js";
 export {
   options,
   SKR1_V3_VERSION_UUID,
