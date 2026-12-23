@@ -1,7 +1,7 @@
 // Node.js filesystem StateStore with atomic 0600/0700 writes.
 // Restricted to Node-only runtimes (explicitly allowlisted in scripts/check-dag.mjs).
 
-import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { StateStore } from "./types.js";
 
@@ -99,4 +99,32 @@ export class NodeFsStateStore implements StateStore {
     await walk(this.rootDir, "");
     return out.sort();
   }
+}
+
+/**
+ * Reads regular files from a legacy wrapper data directory (root + `mpl_db/`)
+ * into a `WrapperFileMap` suitable for `convertWrapperFiles` or `Manager.importWrapperFiles`.
+ */
+export async function readWrapperDirFiles(dir: string): Promise<Record<string, Uint8Array>> {
+  const root = resolve(dir);
+  const out: Record<string, Uint8Array> = {};
+  const loadDir = async (absDir: string, relPrefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(absDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw err;
+    }
+    for (const name of entries) {
+      const full = join(absDir, name);
+      const st = await lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      out[rel] = new Uint8Array(await readFile(full));
+    }
+  };
+  await loadDir(root, "");
+  await loadDir(join(root, "mpl_db"), "mpl_db");
+  return out;
 }

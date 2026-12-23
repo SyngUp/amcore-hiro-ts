@@ -92,3 +92,37 @@ export {
   type AmpTokens,
   type BuildRunSessionOptions,
 } from "./run-session.js";
+export {
+  wrapperVFromAid,
+  wrapperDiffuseV,
+  wrapperMixFirst,
+  wrapperMixSecond,
+} from "./wrapper-v.js";
+export {
+  wrapperDeriveCa60,
+  wrapperDeriveAesKey,
+  wrapperXformCt,
+  wrapperDiffuseByte,
+  wrapperMutateB,
+  wrapperMixStageC,
+  wrapperRunFlow,
+  type WrapperFields,
+} from "./wrapper-container.js";
+export {
+  openSqliteReadOnly,
+  parseSqliteCreateTable,
+  walChecksumBytes,
+  SqliteReadOnlyDb,
+  type SqliteRow,
+  type SqliteValue,
+} from "./wrapper-sqlite.js";
+export {
+  readWrapperFiles,
+  convertWrapperData,
+  convertWrapperFiles,
+  type WrapperFileMap,
+  type WrapperData,
+  type WrapperIdentityDoc,
+  type WrapperBundle,
+  type WrapperConvertOptions,
+} from "./wrapper-migrate.js";

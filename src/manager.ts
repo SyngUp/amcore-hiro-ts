@@ -6,6 +6,12 @@ import { ClassicSeedContext, validateSidsFraming } from "./account/classic-seed.
 import { provisionAndLogin, type LoginOptions } from "./account/login.js";
 import type { SubscriptionStatus } from "./account/session-status.js";
 import type { DeviceSlotList } from "./account/slots.js";
+import {
+  convertWrapperFiles,
+  type WrapperBundle,
+  type WrapperConvertOptions,
+  type WrapperFileMap,
+} from "./account/wrapper-migrate.js";
 import type { CatalogSong } from "./ampapi/client.js";
 import {
   Client,
@@ -33,8 +39,23 @@ import type {
   StateStore,
   StoreSessionFile,
 } from "./store/types.js";
-import { fromB64, toB64, toHex, utf8 } from "./util/bytes.js";
+import { fromB64, fromHex, toB64, toHex, utf8 } from "./util/bytes.js";
 import { CoreError } from "./util/errors.js";
+
+function decodeProfileData60(raw?: string): Uint8Array | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{120}$/.test(trimmed)) {
+    return fromHex(trimmed);
+  }
+  try {
+    const b = fromB64(trimmed);
+    if (b.byteLength === 60) return b;
+  } catch {
+    // ignore malformed base64
+  }
+  return undefined;
+}
 
 const ACCOUNT_PREFIX = "accounts/";
 const DEFAULT_ACCOUNT_KEY = "meta/default-account";
@@ -130,8 +151,8 @@ export class Manager {
     if (record.sidsB64 && record.device.android_id && record.device.state?.profile_data) {
       try {
         const sids = fromB64(record.sidsB64);
-        const mid60 = fromB64(record.device.state.profile_data);
-        if (mid60.byteLength === 60) {
+        const mid60 = decodeProfileData60(record.device.state.profile_data);
+        if (mid60) {
           return new ClassicSeedContext({
             accountMaterial: [sids, record.device.android_id, mid60],
           });
@@ -195,8 +216,8 @@ export class Manager {
       const validSids = validateSidsFraming(input.sids);
       sidsB64 = toB64(validSids);
       if (!derivedMaterial && input.device.android_id && input.device.state?.profile_data) {
-        const mid60 = fromB64(input.device.state.profile_data);
-        if (mid60.byteLength === 60) {
+        const mid60 = decodeProfileData60(input.device.state.profile_data);
+        if (mid60) {
           derivedMaterial = [validSids, input.device.android_id, mid60];
         }
       }
@@ -241,12 +262,46 @@ export class Manager {
     acc.record.sidsB64 = toB64(valid);
     acc.record.updatedAt = Date.now();
     if (acc.record.device.android_id && acc.record.device.state?.profile_data) {
-      const mid60 = fromB64(acc.record.device.state.profile_data);
-      if (mid60.byteLength === 60) {
+      const mid60 = decodeProfileData60(acc.record.device.state.profile_data);
+      if (mid60) {
         acc.client.classicSeedContext.setAccountMaterial(valid, acc.record.device.android_id, mid60);
       }
     }
     await this.stateStore.set(`${ACCOUNT_PREFIX}${acc.record.id}.json`, JSON.stringify(acc.record));
+  }
+
+  /**
+   * Migrates and imports a complete legacy wrapper directory file map into this Manager,
+   * persisting credentials (through `stateStore`, including any `EncryptedStateStore` codec)
+   * and binding `IC-Info.sids` for Classic playback when valid.
+   */
+  async importWrapperFiles(
+    files: WrapperFileMap,
+    opts?: WrapperConvertOptions & {
+      username?: string;
+      region?: string;
+      setDefault?: boolean;
+    },
+  ): Promise<{
+    account: ManagedAccountSummary;
+    bundle: WrapperBundle;
+  }> {
+    const bundle = convertWrapperFiles(files, opts);
+    let validSids: Uint8Array | undefined;
+    try {
+      validSids = validateSidsFraming(bundle.sids);
+    } catch {
+      // Allow synthetic/non-framed SIDS blobs during migration; real IC-Info.sids auto-binds Classic.
+    }
+    const account = await this.importAccount({
+      device: bundle.device,
+      session: bundle.session,
+      sids: validSids,
+      username: opts?.username,
+      region: opts?.region,
+      setDefault: opts?.setDefault ?? true,
+    });
+    return { account, bundle };
   }
 
   exportAccount(selector = ""): { device: DeviceProfileFile; session: StoreSessionFile; sids?: Uint8Array } {
@@ -359,18 +414,6 @@ export class Manager {
     opts?: { selector?: string; bootstrap?: boolean; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
   ): Promise<DispatchResult> {
     return this.client(opts?.selector).dispatch(adamId, opts);
-  }
-
-  /**
-   * Multi-account Classic dispatch helper (mirrors Go `Manager.ClassicDispatch`, #26):
-   * forces Classic bootstrap (`628B sbsync` when needed) so `classicAssets` and account
-   * seed material are resolved consistently for Classic audio/MV playback & download.
-   */
-  classicDispatch(
-    adamId: string,
-    opts?: { selector?: string; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
-  ): Promise<DispatchResult> {
-    return this.client(opts?.selector).dispatch(adamId, { ...opts, bootstrap: true });
   }
 
   key(
