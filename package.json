@@ -27,6 +27,14 @@
       "types": "./dist/store/index.d.ts",
       "import": "./dist/store/index.js"
     },
+    "./node-fs": {
+      "types": "./dist/store/node-fs.d.ts",
+      "import": "./dist/store/node-fs.js"
+    },
+    "./node-http": {
+      "types": "./dist/net/node-http.d.ts",
+      "import": "./dist/net/node-http.js"
+    },
     "./fairplay": {
       "types": "./dist/fairplay/index.d.ts",
       "import": "./dist/fairplay/index.js"

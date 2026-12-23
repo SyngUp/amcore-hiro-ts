@@ -1612,6 +1612,7 @@ export function muxProgressiveMP4(
           if (b.type === "trun") truns.push(b);
         });
 
+        const chunkStartSec = Number(totalDuration) / trackTimescale;
         let fragSampleCount = 0;
         let fragDataBytes = 0;
         const fragPayloadParts: Uint8Array[] = [];
@@ -1698,7 +1699,6 @@ export function muxProgressiveMP4(
           const chunkIdx = chunkSampleCounts.length;
           chunkRelOffsets.push(0n);
           chunkSampleCounts.push(fragSampleCount);
-          const chunkStartSec = Number(totalDuration) / trackTimescale;
           scheduledChunks.push({
             decodeTimeSec: chunkStartSec,
             trackIdx: tIdx,
@@ -1812,40 +1812,42 @@ export function muxProgressiveMP4(
       }
     };
 
+    // Flatten potentially overlapping cues into monotonic non-overlapping intervals,
+    // merging concurrently active lines with "\n" so simultaneous dialogue is never dropped.
+    const boundsSet = new Set<number>([0]);
+    const normCues = cleanCues.map((c) => {
+      const s = Math.max(0, Math.trunc(c.startMs));
+      const e = Math.max(s + 1, Math.trunc(c.endMs));
+      boundsSet.add(s);
+      boundsSet.add(e);
+      return { startMs: s, endMs: e, text: c.text };
+    });
+    const bounds = [...boundsSet].sort((a, b) => a - b);
     let cursorMs = 0;
-    for (const cue of cleanCues) {
-      const start = Math.max(cursorMs, Math.trunc(cue.startMs));
-      const end = Math.max(start + 1, Math.trunc(cue.endMs));
-      if (start > cursorMs) {
-        const empty = encodeTx3gSample("");
-        const cIdx = subChunkSampleCounts.length;
-        subChunkRelOffsets.push(0n);
-        subChunkSampleCounts.push(1);
-        subSampleSizes.push(empty.byteLength);
-        appendSubStts(start - cursorMs);
-        scheduledChunks.push({
-          decodeTimeSec: cursorMs / subTimescale,
-          trackIdx: subTrackIdx,
-          chunkIdx: cIdx,
-          parts: [empty],
-          byteLength: empty.byteLength,
-        });
-        cursorMs = start;
+    for (let bi = 0; bi + 1 < bounds.length; bi++) {
+      const segStart = bounds[bi]!;
+      const segEnd = bounds[bi + 1]!;
+      if (segEnd <= segStart) continue;
+      const activeTexts: string[] = [];
+      for (const cue of normCues) {
+        if (cue.startMs <= segStart && cue.endMs >= segEnd) {
+          if (!activeTexts.includes(cue.text)) activeTexts.push(cue.text);
+        }
       }
-      const sample = encodeTx3gSample(cue.text);
+      const sample = encodeTx3gSample(activeTexts.join("\n"));
       const cIdx = subChunkSampleCounts.length;
       subChunkRelOffsets.push(0n);
       subChunkSampleCounts.push(1);
       subSampleSizes.push(sample.byteLength);
-      appendSubStts(end - start);
+      appendSubStts(segEnd - segStart);
       scheduledChunks.push({
-        decodeTimeSec: start / subTimescale,
+        decodeTimeSec: segStart / subTimescale,
         trackIdx: subTrackIdx,
         chunkIdx: cIdx,
         parts: [sample],
         byteLength: sample.byteLength,
       });
-      cursorMs = end;
+      cursorMs = segEnd;
     }
 
     const subMovieDur = mulDivRound(BigInt(cursorMs), BigInt(movieTimescale), BigInt(subTimescale));

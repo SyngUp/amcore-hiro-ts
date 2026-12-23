@@ -103,6 +103,7 @@ export class Manager {
   private readonly leases = new Map<string, LeaseState>();
   private readonly leaseFlights = new Map<string, Promise<LeaseState>>();
   private readonly loginFlights = new Map<string, Promise<ManagedAccountSummary>>();
+  private readonly persistQueues = new Map<string, Promise<void>>();
   private defaultAccountId = "";
 
   private constructor(opts: ManagerOptions) {
@@ -164,15 +165,31 @@ export class Manager {
     return undefined;
   }
 
+  private enqueuePersist(id: string, task: () => Promise<void>): Promise<void> {
+    const prev = this.persistQueues.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tail = next.finally(() => {
+      if (this.persistQueues.get(id) === tail) this.persistQueues.delete(id);
+    });
+    this.persistQueues.set(id, tail);
+    return next;
+  }
+
   private registerInMemory(record: AccountRecord, classicSeedContext?: ClassicSeedContext): ManagedAccount {
-    const client = new Client(record.device, record.session, {
+    let client!: Client;
+    client = new Client(record.device, record.session, {
       http: this.http,
       directHttp: this.directHttp,
       classicSeedContext: this.buildSeedContextForRecord(record, classicSeedContext),
       onSessionUpdated: async (updatedSession) => {
-        record.session = updatedSession;
-        record.updatedAt = Date.now();
-        await this.stateStore.set(`${ACCOUNT_PREFIX}${record.id}.json`, JSON.stringify(record));
+        await this.enqueuePersist(record.id, async () => {
+          // Guard against stale Client instances overwriting a newer login or resurrecting a deleted account.
+          const current = this.accounts.get(record.id);
+          if (!current || current.client !== client) return;
+          record.session = structuredClone(updatedSession);
+          record.updatedAt = Date.now();
+          await this.stateStore.set(`${ACCOUNT_PREFIX}${record.id}.json`, JSON.stringify(record));
+        });
       },
     });
     const entry: ManagedAccount = { record, client };
@@ -240,7 +257,10 @@ export class Manager {
           })
         : undefined);
     const entry = this.registerInMemory(record, seedCtx);
-    await this.stateStore.set(`${ACCOUNT_PREFIX}${id}.json`, JSON.stringify(record));
+    await this.enqueuePersist(id, async () => {
+      if (this.accounts.get(id)?.client !== entry.client) return;
+      await this.stateStore.set(`${ACCOUNT_PREFIX}${id}.json`, JSON.stringify(record));
+    });
     if (input.setDefault || input.makeDefault || !this.defaultAccountId) {
       this.defaultAccountId = id;
       await this.stateStore.set(DEFAULT_ACCOUNT_KEY, id);
@@ -267,7 +287,10 @@ export class Manager {
         acc.client.classicSeedContext.setAccountMaterial(valid, acc.record.device.android_id, mid60);
       }
     }
-    await this.stateStore.set(`${ACCOUNT_PREFIX}${acc.record.id}.json`, JSON.stringify(acc.record));
+    await this.enqueuePersist(acc.record.id, async () => {
+      if (this.accounts.get(acc.record.id)?.client !== acc.client) return;
+      await this.stateStore.set(`${ACCOUNT_PREFIX}${acc.record.id}.json`, JSON.stringify(acc.record));
+    });
   }
 
   /**
@@ -316,7 +339,10 @@ export class Manager {
   async removeAccount(selector: string): Promise<void> {
     const acc = this.resolveAccount(selector);
     this.accounts.delete(acc.record.id);
-    await this.stateStore.delete(`${ACCOUNT_PREFIX}${acc.record.id}.json`);
+    await this.enqueuePersist(acc.record.id, async () => {
+      if (this.accounts.has(acc.record.id)) return;
+      await this.stateStore.delete(`${ACCOUNT_PREFIX}${acc.record.id}.json`);
+    });
     if (this.defaultAccountId === acc.record.id) {
       this.defaultAccountId = this.accounts.keys().next().value ?? "";
       if (this.defaultAccountId) await this.stateStore.set(DEFAULT_ACCOUNT_KEY, this.defaultAccountId);

@@ -21,6 +21,14 @@ const HANDLER_TO_TRACK_NAME: Record<string, string> = {
   clcp: "subtitle",
 };
 
+/** Allocates an independent Uint8Array copy (safe even when input is a Node.js Buffer). */
+function copyBytes(u: Uint8Array, start = 0, end = u.byteLength): Uint8Array {
+  const sub = u.subarray(start, end);
+  const out = new Uint8Array(sub.byteLength);
+  out.set(sub);
+  return out;
+}
+
 export interface ClassicRandomAccessSource {
   readonly size: number;
   readRange(offset: number, length: number): Promise<Uint8Array>;
@@ -40,7 +48,7 @@ export class MemoryRangeSource implements ClassicRandomAccessSource {
     if (offset < 0 || length < 0 || offset + length > this.size) {
       throw new CoreError("unavailable", "mp4.classicStream", `range [${offset}, ${offset + length}) out of bounds (${this.size})`);
     }
-    return this.buf.slice(offset, offset + length);
+    return copyBytes(this.buf, offset, offset + length);
   }
 }
 
@@ -134,6 +142,8 @@ export interface ClassicStreamSample {
   compositionOffset: number;
   isSync: boolean;
   encrypted: boolean;
+  /** 1-based `stsd` sample_description_index from `stsc`. */
+  descIndex: number;
 }
 
 export interface ClassicStreamTrack {
@@ -383,46 +393,65 @@ export class ClassicStreamReader {
     }
 
     const mdatPayload = concat(...decryptedSamples);
-    const hasCto = slice.some((s) => s.compositionOffset !== 0);
-    const trunFlags = 0x000001 | 0x000100 | 0x000200 | 0x000400 | (hasCto ? 0x000800 : 0);
-    const entrySize = hasCto ? 16 : 12;
-
     const mfhdBody = new Uint8Array(8);
     putU32be(mfhdBody, 4, sequenceNumber);
-    const tfhdBody = new Uint8Array(8);
-    putU32be(tfhdBody, 0, 0x020000); // default-base-is-moof
-    putU32be(tfhdBody, 4, track.trackId);
-    const tfdtBody = new Uint8Array(12);
-    tfdtBody[0] = 1; // v1 64-bit
-    putU64be(tfdtBody, 4, slice[0]!.decodeTime);
 
-    const trunBody = new Uint8Array(12 + slice.length * entrySize);
-    const trunDv = new DataView(trunBody.buffer);
-    putU32be(trunBody, 0, (hasCto ? 0x01000000 : 0) | trunFlags);
-    putU32be(trunBody, 4, slice.length);
-    // placeholder data_offset at byte 8 (patched after moof size is known)
-    let q = 12;
+    // Group contiguous runs sharing the same sample_description_index into separate traf boxes
+    // so multi-stsd Classic files preserve exact decoder config transitions.
+    interface DescRun {
+      descIndex: number;
+      samples: ClassicStreamSample[];
+      payloadOffset: number;
+    }
+    const runs: DescRun[] = [];
+    let payloadCursor = 0;
     for (const s of slice) {
-      putU32be(trunBody, q, s.duration);
-      putU32be(trunBody, q + 4, s.size);
-      // sample_flags: sync => 0x02000000, non-sync => 0x01010000
-      putU32be(trunBody, q + 8, s.isSync ? 0x02000000 : 0x01010000);
-      q += 12;
-      if (hasCto) {
-        trunDv.setInt32(q, s.compositionOffset, false);
-        q += 4;
+      const last = runs[runs.length - 1];
+      if (last && last.descIndex === s.descIndex) {
+        last.samples.push(s);
+      } else {
+        runs.push({ descIndex: s.descIndex, samples: [s], payloadOffset: payloadCursor });
       }
+      payloadCursor += s.size;
     }
 
-    const buildMoof = (dataOffset: number): Uint8Array => {
-      trunDv.setInt32(8, dataOffset, false);
-      return writeBox(
-        "moof",
-        concat(
-          writeBox("mfhd", mfhdBody),
+    const buildMoof = (baseDataOffset: number): Uint8Array => {
+      const trafBoxes: Uint8Array[] = [];
+      for (const run of runs) {
+        const hasCto = run.samples.some((s) => s.compositionOffset !== 0);
+        const trunFlags = 0x000001 | 0x000100 | 0x000200 | 0x000400 | (hasCto ? 0x000800 : 0);
+        const entrySize = hasCto ? 16 : 12;
+        // tfhd flags: default-base-is-moof (0x020000) | sample-description-index-present (0x000002)
+        const tfhdBody = new Uint8Array(12);
+        putU32be(tfhdBody, 0, 0x020002);
+        putU32be(tfhdBody, 4, track.trackId);
+        putU32be(tfhdBody, 8, run.descIndex);
+
+        const tfdtBody = new Uint8Array(12);
+        tfdtBody[0] = 1; // v1 64-bit
+        putU64be(tfdtBody, 4, run.samples[0]!.decodeTime);
+
+        const trunBody = new Uint8Array(12 + run.samples.length * entrySize);
+        const trunDv = new DataView(trunBody.buffer);
+        putU32be(trunBody, 0, (hasCto ? 0x01000000 : 0) | trunFlags);
+        putU32be(trunBody, 4, run.samples.length);
+        trunDv.setInt32(8, baseDataOffset + run.payloadOffset, false);
+        let q = 12;
+        for (const s of run.samples) {
+          putU32be(trunBody, q, s.duration);
+          putU32be(trunBody, q + 4, s.size);
+          putU32be(trunBody, q + 8, s.isSync ? 0x02000000 : 0x01010000);
+          q += 12;
+          if (hasCto) {
+            trunDv.setInt32(q, s.compositionOffset, false);
+            q += 4;
+          }
+        }
+        trafBoxes.push(
           writeBox("traf", concat(writeBox("tfhd", tfhdBody), writeBox("tfdt", tfdtBody), writeBox("trun", trunBody))),
-        ),
-      );
+        );
+      }
+      return writeBox("moof", concat(writeBox("mfhd", mfhdBody), ...trafBoxes));
     };
     const probeMoof = buildMoof(0);
     const mdatHeaderSize = mdatPayload.byteLength + 8 > 0xffffffff ? 16 : 8;
@@ -545,7 +574,7 @@ export async function openClassicMp4Stream(
     if (n) normKeys[k] = n;
   }
 
-  const cleanMoov = rawMoov.slice();
+  const cleanMoov = copyBytes(rawMoov);
   const decryptedHandlers = new Set<string>();
   for (const [handler, trackName] of Object.entries(HANDLER_TO_TRACK_NAME)) {
     if (normKeys[trackName]) decryptedHandlers.add(handler);
@@ -668,6 +697,7 @@ export async function openClassicMp4Stream(
           compositionOffset: ctos[sIdx]!,
           isSync: syncSet ? syncSet.has(sIdx + 1) : true,
           encrypted: encryptedEntryIndices.has(descIdx),
+          descIndex: descIdx,
         });
         pos += sz;
         dts += BigInt(dur);

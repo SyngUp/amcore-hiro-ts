@@ -4,7 +4,7 @@
 
 import { fromUtf8 } from "../util/bytes.js";
 import type { HttpClient } from "../net/http.js";
-import { parseMediaPlaylist, resolveURL, type ByteRange } from "./audio.js";
+import { resolveURL, type ByteRange } from "./audio.js";
 import type { DualTrackMasterPlaylist, MediaRendition } from "./video.js";
 
 export type SubtitleKind = "cc" | "clcp" | "webvtt" | "tx3g";
@@ -377,22 +377,125 @@ export interface FetchWebVttOptions {
   webVtt?: WebVttOptions;
 }
 
+const CROSS_ORIGIN_SAFE_HEADERS = new Set([
+  "user-agent",
+  "accept",
+  "accept-language",
+]);
+
+function sanitizeUrlForError(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+  }
+}
+
+function filterHeadersForTarget(
+  baseUrl: string,
+  targetUrl: string,
+  headers?: Record<string, string>,
+): Record<string, string> {
+  if (!headers) return {};
+  let sameOrigin = false;
+  try {
+    sameOrigin = new URL(baseUrl).origin === new URL(targetUrl).origin;
+  } catch {
+    sameOrigin = false;
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "range") continue;
+    if (sameOrigin || CROSS_ORIGIN_SAFE_HEADERS.has(lk)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function parseAttrList(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const re = /([A-Z0-9-]+)=("(?:[^"\\]|\\.)*"|[^,]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const k = m[1]!;
+    let v = m[2]!.trim();
+    if (v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseByteRangeToken(raw: string, prevEnd: number): ByteRange | null {
+  const parts = raw.trim().split("@");
+  const length = Number.parseInt(parts[0] ?? "", 10);
+  if (!Number.isFinite(length) || length <= 0) return null;
+  const offset = parts.length > 1 ? Number.parseInt(parts[1]!, 10) : prevEnd;
+  if (!Number.isFinite(offset) || offset < 0) return null;
+  return { offset, length, hasOffset: parts.length > 1 };
+}
+
+interface SubtitleSegmentEntry {
+  uri: string;
+  byteRange: ByteRange | null;
+  mapURI?: string;
+  mapRange: ByteRange | null;
+}
+
+/** Parses an HLS WebVTT media playlist where `#EXT-X-MAP` is optional. */
+function parseSubtitleMediaPlaylist(text: string): SubtitleSegmentEntry[] {
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const out: SubtitleSegmentEntry[] = [];
+  let curMapUri: string | undefined;
+  let curMapRange: ByteRange | null = null;
+  let pendingRange: ByteRange | null = null;
+  let lastRangeEnd = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-MAP:")) {
+      const attrs = parseAttrList(line.slice("#EXT-X-MAP:".length));
+      curMapUri = attrs.URI || undefined;
+      curMapRange = attrs.BYTERANGE ? parseByteRangeToken(attrs.BYTERANGE, 0) : null;
+      continue;
+    }
+    if (line.startsWith("#EXT-X-BYTERANGE:")) {
+      pendingRange = parseByteRangeToken(line.slice("#EXT-X-BYTERANGE:".length), lastRangeEnd);
+      if (pendingRange) lastRangeEnd = pendingRange.offset + pendingRange.length;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    out.push({
+      uri: line,
+      byteRange: pendingRange,
+      mapURI: curMapUri,
+      mapRange: curMapRange,
+    });
+    pendingRange = null;
+  }
+  return out;
+}
+
 async function fetchResourceBytes(
   http: HttpClient,
+  baseUrl: string,
   url: string,
   range: ByteRange | null,
   headers?: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const reqHeaders: Record<string, string> = { ...(headers ?? {}) };
-  delete reqHeaders["Range"];
-  delete reqHeaders["range"];
+  const reqHeaders = filterHeadersForTarget(baseUrl, url, headers);
   if (range) {
     reqHeaders["Range"] = `bytes=${range.offset}-${range.offset + range.length - 1}`;
   }
   const resp = await http.do({ method: "GET", url, headers: reqHeaders, signal });
   if (resp.status < 200 || resp.status >= 300) {
-    throw new Error(`hls: subtitle fetch HTTP ${resp.status} for ${url}`);
+    throw new Error(`hls: subtitle fetch HTTP ${resp.status} for ${sanitizeUrlForError(url)}`);
   }
   return resp.body;
 }
@@ -404,15 +507,17 @@ export async function fetchHlsWebVttSegments(
 ): Promise<string[]> {
   const cleanUrl = playlistURL.trim();
   if (!cleanUrl) return [];
-  const rawBody = fromUtf8(await fetchResourceBytes(opts.http, cleanUrl, null, opts.headers, opts.signal));
+  const rawBody = fromUtf8(
+    await fetchResourceBytes(opts.http, cleanUrl, cleanUrl, null, opts.headers, opts.signal),
+  );
   if (rawBody.replace(/^\uFEFF/, "").trimStart().startsWith("WEBVTT")) {
     return [rawBody];
   }
-  const pl = parseMediaPlaylist(rawBody, cleanUrl);
-  if (pl.segments.length === 0) return [];
+  const allSegs = parseSubtitleMediaPlaylist(rawBody);
+  if (allSegs.length === 0) return [];
 
   const maxSegments = Math.max(1, opts.maxSegments ?? 600);
-  const segs = pl.segments.slice(0, maxSegments);
+  const segs = allSegs.slice(0, maxSegments);
   const mapCache = new Map<string, string>();
   const out: string[] = [];
 
@@ -425,13 +530,13 @@ export async function fetchHlsWebVttSegments(
       if (cached !== undefined) {
         headerText = cached;
       } else {
-        const mb = await fetchResourceBytes(opts.http, mapUrl, seg.mapRange, opts.headers, opts.signal);
+        const mb = await fetchResourceBytes(opts.http, cleanUrl, mapUrl, seg.mapRange, opts.headers, opts.signal);
         headerText = fromUtf8(mb).replace(/^\uFEFF/, "").replace(/[\r\n]+$/, "");
         mapCache.set(cacheKey, headerText);
       }
     }
     const segUrl = resolveSignedResourceURL(cleanUrl, seg.uri);
-    const sb = await fetchResourceBytes(opts.http, segUrl, seg.byteRange, opts.headers, opts.signal);
+    const sb = await fetchResourceBytes(opts.http, cleanUrl, segUrl, seg.byteRange, opts.headers, opts.signal);
     if (sb.byteLength === 0 && headerText && !seg.byteRange) continue;
     const text = fromUtf8(sb).replace(/^\uFEFF/, "");
     out.push(headerText ? `${headerText}\n\n${text}` : text);

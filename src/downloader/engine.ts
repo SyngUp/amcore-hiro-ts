@@ -168,6 +168,8 @@ export interface DownloadedTrack {
   data: Uint8Array;
   cover?: Uint8Array;
   sidecars: DownloadedSidecar[];
+  /** Non-fatal warnings encountered during download (e.g. optional subtitle fetch failure). */
+  warnings?: string[];
 }
 
 export interface DownloadMusicVideoOptions
@@ -1209,7 +1211,8 @@ export class Downloader {
       );
     };
 
-    const hlsMasterUrl = dispatch.hlsUrl ?? dispatch.masterUrl;
+    const hlsMasterUrl =
+      dispatch.hlsUrl ?? (dispatch.classicAssets && dispatch.classicAssets.length > 0 ? "" : dispatch.masterUrl);
     if (opts.preferClassic || !hlsMasterUrl) {
       try {
         const classicResult = await tryClassicFallback();
@@ -1404,6 +1407,7 @@ export class Downloader {
         : undefined;
     let subtitleCues: SubtitleCue[] = [];
     const sidecars: DownloadedSidecar[] = [];
+    const warnings: string[] = [];
     if (subtitleRendition?.uri) {
       try {
         const videoInitDefs = inspectInitDefaults(videoTrack.cleanInit);
@@ -1424,8 +1428,12 @@ export class Downloader {
           const content = fmt === "srt" ? formatSubtitleSrt(subtitleCues) : formatSubtitleVtt(subtitleCues);
           if (content) sidecars.push({ format: fmt, extension: fmt, content });
         }
-      } catch {
-        // Non-fatal: continue muxing MV without subtitles.
+      } catch (err) {
+        if (opts.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`subtitle fetch failed: ${msg}`);
       }
     }
 
@@ -1511,6 +1519,7 @@ export class Downloader {
       data: finalData,
       cover,
       sidecars,
+      warnings: warnings.length > 0 ? warnings : undefined,
     };
   }
 

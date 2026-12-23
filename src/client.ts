@@ -284,7 +284,7 @@ export class Client {
   private certDer?: Uint8Array;
   private certUrlCached = "";
   private readonly radioCerts = new Map<string, Uint8Array>();
-  private ampTokenFlight: Promise<AMPTokens> | null = null;
+  private ampTokenFlight: Promise<AMPTokens | null> | null = null;
   private webAmpClient: AmpApiClient | null = null;
   private sessionGeneration = 1;
   private tokenVersion = 0;
@@ -597,6 +597,9 @@ export class Client {
     const allowOnline = opts?.allowOnline ?? true;
     const nowMs = Date.now();
     let staleLocal: SubscriptionStatus | null = null;
+    const migrationInferred =
+      (this.session as { migration?: { subscriptionStatusInferred?: boolean } }).migration
+        ?.subscriptionStatusInferred === true;
     if (this.session.subscriptionStatus || this.session.accountFlags) {
       const local = evaluateSubscriptionStatus(
         {
@@ -606,10 +609,14 @@ export class Client {
         nowMs,
         "session",
       );
-      if (local.active === true || (local.active === false && local.state !== "expired")) {
+      // Do not treat an offline-inferred wrapper migration status as online-verified.
+      if (local.active === true && !(allowOnline && migrationInferred)) {
         return local;
       }
-      if (local.active === false) staleLocal = local;
+      if (local.active === false && local.state !== "expired") {
+        return local;
+      }
+      if (local.active !== null) staleLocal = local;
     }
     if (!allowOnline) {
       return staleLocal ?? { state: "unknown", active: null, source: "session" };
@@ -663,6 +670,8 @@ export class Client {
           const sanitized = sanitizeSubscriptionStatus(doc);
           if (sanitized) {
             this.session.subscriptionStatus = sanitized;
+            const mig = (this.session as { migration?: { subscriptionStatusInferred?: boolean } }).migration;
+            if (mig) mig.subscriptionStatusInferred = false;
             await this.onSessionUpdated?.(this.session);
           }
         }
@@ -797,58 +806,64 @@ export class Client {
   // --- AMP Tokens (signed-actions /apiToken -> createMusicToken) ---
 
   async ampTokens(forceRefresh = false, signal?: AbortSignal, rejectedVersion?: number): Promise<AMPTokens> {
-    const effectiveForce =
-      forceRefresh && (rejectedVersion === undefined || rejectedVersion === this.tokenVersion);
-    if (
-      !effectiveForce &&
-      this.session.mediaUserToken &&
-      isApiTokenFresh(this.session.apiToken, this.session.apiTokenExpiresAt, Date.now() / 1000, DEFAULT_TOKEN_EXPIRY_SKEW_SEC)
-    ) {
-      return {
-        apiToken: this.session.apiToken!,
-        mediaUserToken: this.session.mediaUserToken,
-        apiTokenExpiresAt: this.session.apiTokenExpiresAt ?? 0,
-        acquiredAt: this.session.ampAcquiredAt ?? 0,
-      };
-    }
-    if (this.ampTokenFlight) return this.ampTokenFlight;
-    const gen = this.sessionGeneration;
-    let flight!: Promise<AMPTokens>;
-    flight = (async () => {
-      try {
-        const bag = await this.loadBag(signal);
-        const sap = await this.ensureSAP(signal);
-        const fresh = await acquireAMPTokens(this.http, this.device, this.session, { bag, sap, signal });
-        if (this.sessionGeneration !== gen) {
-          return {
-            apiToken: this.session.apiToken ?? fresh.apiToken,
-            mediaUserToken: this.session.mediaUserToken ?? fresh.mediaUserToken,
-            apiTokenExpiresAt: this.session.apiTokenExpiresAt ?? fresh.apiTokenExpiresAt,
-            acquiredAt: this.session.ampAcquiredAt ?? fresh.acquiredAt,
-          };
-        }
-        this.session.apiToken = fresh.apiToken;
-        this.session.apiTokenExpiresAt = fresh.apiTokenExpiresAt;
-        this.session.mediaUserToken = fresh.mediaUserToken;
-        this.session.ampAcquiredAt = fresh.acquiredAt;
-        this.tokenVersion++;
-        await this.onSessionUpdated?.(this.session);
-        return fresh;
-      } finally {
-        if (this.ampTokenFlight === flight) this.ampTokenFlight = null;
+    for (let retry = 0; retry < 3; retry++) {
+      const effectiveForce =
+        forceRefresh &&
+        retry === 0 &&
+        (rejectedVersion === undefined || rejectedVersion === this.tokenVersion);
+      if (
+        !effectiveForce &&
+        this.session.mediaUserToken &&
+        isApiTokenFresh(this.session.apiToken, this.session.apiTokenExpiresAt, Date.now() / 1000, DEFAULT_TOKEN_EXPIRY_SKEW_SEC)
+      ) {
+        return {
+          apiToken: this.session.apiToken!,
+          mediaUserToken: this.session.mediaUserToken,
+          apiTokenExpiresAt: this.session.apiTokenExpiresAt ?? 0,
+          acquiredAt: this.session.ampAcquiredAt ?? 0,
+        };
       }
-    })();
-    this.ampTokenFlight = flight;
-    return flight;
+      if (this.ampTokenFlight) {
+        const joined = await this.ampTokenFlight;
+        if (joined) return joined;
+        continue;
+      }
+      const gen = this.sessionGeneration;
+      let flight!: Promise<AMPTokens | null>;
+      flight = (async (): Promise<AMPTokens | null> => {
+        try {
+          const bag = await this.loadBag(signal);
+          const sap = await this.ensureSAP(signal);
+          const fresh = await acquireAMPTokens(this.http, this.device, this.session, { bag, sap, signal });
+          if (this.sessionGeneration !== gen) {
+            // Session was replaced while refresh was in flight: discard stale tokens and re-read.
+            return null;
+          }
+          this.session.apiToken = fresh.apiToken;
+          this.session.apiTokenExpiresAt = fresh.apiTokenExpiresAt;
+          this.session.mediaUserToken = fresh.mediaUserToken;
+          this.session.ampAcquiredAt = fresh.acquiredAt;
+          this.tokenVersion++;
+          await this.onSessionUpdated?.(this.session);
+          return fresh;
+        } finally {
+          if (this.ampTokenFlight === flight) this.ampTokenFlight = null;
+        }
+      })();
+      this.ampTokenFlight = flight;
+      const res = await flight;
+      if (res) return res;
+    }
+    throw new CoreError("sessionExpired", "client.ampTokens", "session rotated repeatedly during AMP token refresh");
   }
 
-  async mediaUserToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {
-    const t = await this.ampTokens(forceRefresh, signal);
+  async mediaUserToken(forceRefresh = false, signal?: AbortSignal, rejectedVersion?: number): Promise<string> {
+    const t = await this.ampTokens(forceRefresh, signal, rejectedVersion);
     return t.mediaUserToken;
   }
 
-  async developerToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {
-    const t = await this.ampTokens(forceRefresh, signal);
+  async developerToken(forceRefresh = false, signal?: AbortSignal, rejectedVersion?: number): Promise<string> {
+    const t = await this.ampTokens(forceRefresh, signal, rejectedVersion);
     return t.apiToken;
   }
 
@@ -969,8 +984,10 @@ export class Client {
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     assertAllowedCredentialURL(rawUrl);
+    let rejectedVersion: number | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const tokens = await this.ampTokens(attempt > 0, signal);
+      const tokens = await this.ampTokens(attempt > 0, signal, rejectedVersion);
+      const usedVersion = this.tokenVersion;
       const resp = await this.http.do({
         method,
         url: rawUrl,
@@ -982,7 +999,10 @@ export class Client {
         },
         signal,
       });
-      if ((resp.status === 401 || resp.status === 403) && attempt === 0) continue;
+      if ((resp.status === 401 || resp.status === 403) && attempt === 0) {
+        rejectedVersion = usedVersion;
+        continue;
+      }
       if (resp.status !== 200) throw new Error(`amcore: radio AMP HTTP ${resp.status}`);
       return JSON.parse(fromUtf8(resp.body)) as Record<string, unknown>;
     }
@@ -1222,12 +1242,15 @@ export class Client {
       throw new CoreError("unsupported", "client.webPlayback", "adamId is required");
     }
     const amp = this.ensureWebAmpClient();
+    let rejectedVersion: number | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const mut = await this.mediaUserToken(attempt > 0, signal);
+      const mut = await this.mediaUserToken(attempt > 0, signal, rejectedVersion);
+      const usedVersion = this.tokenVersion;
       try {
         return await amp.getWebPlayback(mut, cleanId, signal);
       } catch (err) {
         if (attempt === 0 && err instanceof CoreError && err.code === "sessionExpired") {
+          rejectedVersion = usedVersion;
           continue;
         }
         throw err;
@@ -1250,12 +1273,15 @@ export class Client {
     signal?: AbortSignal;
   }): Promise<WebPlaybackLicenseResult> {
     const amp = this.ensureWebAmpClient();
+    let rejectedVersion: number | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const mut = await this.mediaUserToken(attempt > 0, opts.signal);
+      const mut = await this.mediaUserToken(attempt > 0, opts.signal, rejectedVersion);
+      const usedVersion = this.tokenVersion;
       try {
         return await amp.acquireWebPlaybackLicense(mut, opts);
       } catch (err) {
         if (attempt === 0 && err instanceof CoreError && err.code === "sessionExpired") {
+          rejectedVersion = usedVersion;
           continue;
         }
         throw err;

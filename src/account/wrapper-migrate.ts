@@ -347,7 +347,14 @@ export function readWrapperFiles(files: WrapperFileMap, nowMs = Date.now()): Wra
     xtokenRows.push(row);
     if (k.value === wantKey) matchingRows.push(row);
   }
-  if (matchingRows.length === 0 && xtokenRows.length === 1) matchingRows = xtokenRows;
+  if (matchingRows.length === 0 && xtokenRows.length === 1) {
+    const soleKey = String(sqliteRowField(xtokenRows[0]!, "key").value ?? "");
+    const suffix = soleKey.slice("Account.XToken:".length);
+    // Reject explicit mismatched numeric DSIDs to prevent cross-account token mixup.
+    if (!WRAPPER_DIGITS_RE.test(suffix)) {
+      matchingRows = xtokenRows;
+    }
+  }
   if (matchingRows.length !== 1) {
     throw new Error("account: wrapper account requires one 52-character Account.XToken password token");
   }

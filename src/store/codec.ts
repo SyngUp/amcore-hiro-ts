@@ -81,10 +81,21 @@ export function createAesGcmStorageCodec(
 export class EncryptedStateStore implements StateStore {
   readonly inner: StateStore;
   readonly codec: StorageCodec;
+  private readonly keyQueues = new Map<string, Promise<unknown>>();
 
   constructor(inner: StateStore, codec: StorageCodec) {
     this.inner = inner;
     this.codec = codec;
+  }
+
+  private enqueueKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.keyQueues.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.finally(() => {
+      if (this.keyQueues.get(key) === tail) this.keyQueues.delete(key);
+    });
+    this.keyQueues.set(key, tail);
+    return next;
   }
 
   async get(key: string): Promise<string | undefined> {
@@ -93,30 +104,38 @@ export class EncryptedStateStore implements StateStore {
     return await this.codec.open(raw);
   }
 
-  async set(key: string, value: string): Promise<void> {
-    const sealed = await this.codec.seal(value);
-    await this.inner.set(key, sealed);
+  set(key: string, value: string): Promise<void> {
+    return this.enqueueKey(key, async () => {
+      const sealed = await this.codec.seal(value);
+      await this.inner.set(key, sealed);
+    });
   }
 
   delete(key: string): Promise<void> {
-    return this.inner.delete(key);
+    return this.enqueueKey(key, () => this.inner.delete(key));
   }
 
   list(prefix?: string): Promise<string[]> {
     return this.inner.list(prefix);
   }
 
-  /** Re-seals all existing entries matching `prefix` through `codec`. Returns count migrated. */
+  /**
+   * Re-seals all existing entries matching `prefix` through `codec`.
+   * Serialized per key with `set`/`delete` so concurrent mutations are never overwritten.
+   */
   async migrateAll(prefix = ""): Promise<number> {
     const keys = await this.inner.list(prefix);
     let count = 0;
     for (const k of keys) {
-      const raw = await this.inner.get(k);
-      if (raw === undefined) continue;
-      const plain = await this.codec.open(raw);
-      const sealed = await this.codec.seal(plain);
-      await this.inner.set(k, sealed);
-      count++;
+      const migrated = await this.enqueueKey(k, async () => {
+        const raw = await this.inner.get(k);
+        if (raw === undefined) return false;
+        const plain = await this.codec.open(raw);
+        const sealed = await this.codec.seal(plain);
+        await this.inner.set(k, sealed);
+        return true;
+      });
+      if (migrated) count++;
     }
     return count;
   }

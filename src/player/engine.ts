@@ -462,6 +462,38 @@ export class PlayerEngine {
     }
   }
 
+  /** Paces PCM writes against a finite SAB ring buffer instead of dropping overflow frames. */
+  private async pushPcmFrameAsync(frame: DecodedPcmFrame, signal: AbortSignal): Promise<void> {
+    if (this.sabRing) {
+      let off = 0;
+      while (off < frame.samples) {
+        if (signal.aborted) return;
+        const wrote = this.sabRing.push(frame.channels, off, frame.samples - off);
+        if (wrote > 0) {
+          off += wrote;
+          this.bufferedFrames += wrote;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, 10);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    } else if (this.workletNode) {
+      const copies = frame.channels.map((c) => c.slice());
+      const transfer = copies.map((c) => c.buffer);
+      this.workletNode.port.postMessage({ type: "push", planes: copies }, transfer);
+      this.bufferedFrames += frame.samples;
+    }
+  }
+
   private async startClassicPlayback(input: PlayerTrackInput, stream: ResolvedStream): Promise<void> {
     const classic = stream.classic!;
     const client = this.manager.client(input.selector);
@@ -504,15 +536,19 @@ export class PlayerEngine {
       for (let c = 0; c < chCount; c++) {
         planes.push(audioBuf.getChannelData(c).slice(off, off + n));
       }
-      this.pushPcmFrame({
-        channels: planes,
-        samples: n,
-        sampleRate: audioBuf.sampleRate,
-        timestampUs: Math.round((off / audioBuf.sampleRate) * 1_000_000),
-      });
-      this.bufferedFrames += n;
+      await this.pushPcmFrameAsync(
+        {
+          channels: planes,
+          samples: n,
+          sampleRate: audioBuf.sampleRate,
+          timestampUs: Math.round((off / audioBuf.sampleRate) * 1_000_000),
+        },
+        ac.signal,
+      );
     }
-    this.workletNode?.port.postMessage({ type: "eof" });
+    if (!ac.signal.aborted) {
+      this.workletNode?.port.postMessage({ type: "eof" });
+    }
   }
 
   private async startRadioPlayback(input: PlayerTrackInput, stream: ResolvedStream): Promise<void> {
