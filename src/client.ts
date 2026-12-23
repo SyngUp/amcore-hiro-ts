@@ -58,7 +58,7 @@ import {
   machineID18FromGUID,
   type SpcTllvOptions,
 } from "./fairplay/primitives.js";
-import { buildSPC, selectLeafCert, unwrapCKC } from "./fairplay/spc.js";
+import { buildSPC, selectLeafCert, unwrapCKCAuto } from "./fairplay/spc.js";
 import { createFairPlayKey, type FairPlayKey } from "./keystore.js";
 import {
   LEASE_ACTION_DOWNLOAD,
@@ -757,11 +757,20 @@ export class Client {
     }
     const doc = JSON.parse(fromUtf8(resp.body)) as { status?: number; errorCode?: unknown; ckc?: string };
     if (doc.status !== undefined && doc.status !== 0) {
+      const errCode = Number(doc.errorCode ?? doc.status);
+      if (errCode === 2002 || doc.status === 2002) {
+        throw new CoreError(
+          "sessionExpired",
+          "client.fetchKey",
+          `/music/fps rejected SPC with fatal token error 2002 (status=${doc.status} errorCode=${String(doc.errorCode)})`,
+          { failureType: "2002", retryable: false },
+        );
+      }
       throw new CoreError("unavailable", "client.fetchKey", `/music/fps rejected SPC status=${doc.status} errorCode=${String(doc.errorCode)}`);
     }
     if (!doc.ckc) throw new Error("/music/fps reply missing ckc");
     const ckc = fromB64(doc.ckc);
-    const unwrapped = unwrapCKC(ckc, spc.materials.r1, spc.materials.antiReplaySeed, spc.materials.sk);
+    const unwrapped = unwrapCKCAuto(ckc, spc.materials.r1, spc.materials.antiReplaySeed, spc.materials.sk);
     return createFairPlayKey(unwrapped.key, unwrapped.iv, keyUri, ckc);
   }
 

@@ -11,7 +11,12 @@ import {
   buildTLLVStream,
   type SpcTllvOptions,
 } from "./primitives.js";
-import { TAG_R1, unwrapCkcMessage } from "./ckc.js";
+import {
+  TAG_R1,
+  unwrapCkcAny,
+  unwrapCkcMessage,
+  unwrapCkcVideo,
+} from "./ckc.js";
 import { selectLeafCertSync } from "./device-auth.js";
 import { parseTllvStream, windowsV3VideoOptions } from "./options.js";
 
@@ -197,6 +202,74 @@ export function unwrapCKC(data: Uint8Array, r1: Uint8Array, antiReplaySeed: Uint
   );
   const r1Slab = unwrapped.slabs.find((sl) => sl.tag === TAG_R1);
   return { key: unwrapped.key, iv: unwrapped.iv, r1Echo: r1Slab?.value };
+}
+
+export interface CKCVideoKey extends CKCKey {
+  extended: boolean;
+  extendedPayload?: Uint8Array;
+}
+
+/** Unwraps an ExtendedCK video CKC and derives the 16-byte video AES key. */
+export function unwrapCKCVideo(
+  data: Uint8Array,
+  r1: Uint8Array,
+  antiReplaySeed: Uint8Array,
+  sk: Uint8Array,
+): CKCVideoKey {
+  const msg = parseCKC(data);
+  const { key: unwrapped, extendedPayload } = unwrapCkcVideo(
+    {
+      version: msg.version ?? 0,
+      reserved: msg.reserved ?? 0,
+      iv: msg.iv,
+      payload: msg.payload,
+      payloadLen: msg.payload.length,
+    },
+    r1,
+    antiReplaySeed,
+    sk,
+  );
+  const r1Slab = unwrapped.slabs.find((sl) => sl.tag === TAG_R1);
+  return {
+    key: unwrapped.key,
+    iv: unwrapped.iv,
+    r1Echo: r1Slab?.value,
+    extended: true,
+    extendedPayload,
+  };
+}
+
+/**
+ * Unwraps either a standard v1 `EncryptedCK` response or a FairPlay `ExtendedCK`
+ * enhanced-HLS video CKC response (matches `amcore-hiro-go/ckc_unwrap.go`).
+ */
+export function unwrapCKCAuto(
+  data: Uint8Array,
+  r1: Uint8Array,
+  antiReplaySeed: Uint8Array,
+  sk: Uint8Array,
+): CKCVideoKey {
+  const msg = parseCKC(data);
+  const unwrapped = unwrapCkcAny(
+    {
+      version: msg.version ?? 0,
+      reserved: msg.reserved ?? 0,
+      iv: msg.iv,
+      payload: msg.payload,
+      payloadLen: msg.payload.length,
+    },
+    r1,
+    antiReplaySeed,
+    sk,
+  );
+  const r1Slab = unwrapped.slabs.find((sl) => sl.tag === TAG_R1);
+  return {
+    key: unwrapped.key,
+    iv: unwrapped.iv,
+    r1Echo: r1Slab?.value,
+    extended: unwrapped.extended,
+    extendedPayload: unwrapped.extendedPayload,
+  };
 }
 // ---------------------------------------------------------------------------
 // SPC v3 container (Kotone container.py; protocol version 3, 328-byte header,

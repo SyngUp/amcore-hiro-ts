@@ -20,6 +20,13 @@ import {
   type SelectVideoOptions,
 } from "../hls/video.js";
 import {
+  fetchHlsWebVtt,
+  formatSubtitleSrt,
+  formatSubtitleVtt,
+  selectSubtitleRendition,
+  type SubtitleCue,
+} from "../hls/subtitles.js";
+import {
   formatLRC,
   formatPlainText,
   formatSRT,
@@ -30,6 +37,7 @@ import type { Manager } from "../manager.js";
 import {
   decryptClassicMp4,
   decryptFragmentDetailed,
+  extractFragmentOriginMs,
   inspectInitDefaults,
   muxDualTrackFmp4,
   muxProgressiveM4A,
@@ -137,7 +145,7 @@ export interface DownloadTrackOptions {
 }
 
 export interface DownloadedSidecar {
-  format: LyricsSidecarFormat;
+  format: LyricsSidecarFormat | "vtt";
   extension: string;
   content: string;
 }
@@ -169,6 +177,14 @@ export interface DownloadMusicVideoOptions
   videoOptions?: SelectVideoOptions;
   /** Preferred independent `#EXT-X-MEDIA` audio group ID (optional). */
   audioGroup?: string;
+  /** Prefer Classic non-fragmented MV path before Enhanced HLS (default false; matches Hiro #15 & Go #50). */
+  preferClassic?: boolean;
+  /** Fetch HLS WebVTT subtitles and mux as `tx3g` (progressive MP4) / emit sidecars. Default false. */
+  includeSubtitles?: boolean;
+  /** Preferred subtitle language tag (e.g. "en", "zh-Hans", "ja"). */
+  subtitleLanguage?: string;
+  /** Sidecar subtitle formats to emit when `includeSubtitles` is enabled. */
+  sidecarSubtitles?: Array<"vtt" | "srt">;
 }
 
 export interface DownloadRadioOptions
@@ -1160,60 +1176,81 @@ export class Downloader {
       onTrace: opts.onTrace,
       bootstrap: true,
     });
-    if (dispatch.classicAssets && dispatch.classicAssets.length > 0) {
-      let asset: ClassicAsset | null = null;
+
+    const tryClassicFallback = async (): Promise<DownloadedTrack | null> => {
+      if (!dispatch.classicAssets || dispatch.classicAssets.length === 0) return null;
+      normalizeVideoQuality(opts.videoQuality ?? "best");
+      const asset = selectClassicAsset(dispatch.classicAssets, {
+        videoQuality: opts.videoQuality ?? "best",
+        preferVideo: true,
+      });
+      if (!asset) return null;
+      const keysByTrack = deriveAssetKeys(asset.sinfs, {
+        isVideo: asset.isVideo,
+        includeSubtitles: true,
+        seedContext: client.classicSeedContext,
+      });
+      const classicOpts: DownloadTrackOptions & { videoQuality?: string } = {
+        ...(opts as DownloadTrackOptions),
+        videoQuality: opts.videoQuality,
+      };
+      return this.downloadClassicAsset(
+        client,
+        {
+          id: videoId,
+          asset,
+          assets: dispatch.classicAssets,
+          keysByTrack,
+          metadata: dispatch.metadata,
+        },
+        classicOpts,
+        opts.songMeta,
+        true,
+      );
+    };
+
+    const hlsMasterUrl = dispatch.hlsUrl ?? dispatch.masterUrl;
+    if (opts.preferClassic || !hlsMasterUrl) {
       try {
-        // Validate Classic-supported video qualities (4k/2160p are HLS-only when available).
-        normalizeVideoQuality(opts.videoQuality ?? "best");
-        asset = selectClassicAsset(dispatch.classicAssets, {
-          videoQuality: opts.videoQuality ?? "best",
-          preferVideo: true,
-        });
+        const classicResult = await tryClassicFallback();
+        if (classicResult) return classicResult;
       } catch (err) {
-        if (!dispatch.hlsUrl) throw err;
-      }
-      if (asset) {
-        let keysByTrack: Record<string, TrackKeyMaterial> | null = null;
-        try {
-          keysByTrack = deriveAssetKeys(asset.sinfs, {
-            isVideo: asset.isVideo,
-            includeSubtitles: true,
-            seedContext: client.classicSeedContext,
-          });
-        } catch (err) {
-          if (!dispatch.hlsUrl) throw err;
-        }
-        if (keysByTrack) {
-          const classicOpts: DownloadTrackOptions & { videoQuality?: string } = {
-            ...(opts as DownloadTrackOptions),
-            videoQuality: opts.videoQuality,
-          };
-          return this.downloadClassicAsset(
-            client,
-            {
-              id: videoId,
-              asset,
-              assets: dispatch.classicAssets,
-              keysByTrack,
-              metadata: dispatch.metadata,
-            },
-            classicOpts,
-            opts.songMeta,
-            true,
-          );
-        }
+        if (!hlsMasterUrl) throw err;
       }
     }
+
+    try {
+      return await this.downloadEnhancedHlsMusicVideo(client, videoId, dispatch, hlsMasterUrl, opts);
+    } catch (hlsErr) {
+      if (!opts.preferClassic && dispatch.classicAssets && dispatch.classicAssets.length > 0) {
+        try {
+          const classicResult = await tryClassicFallback();
+          if (classicResult) return classicResult;
+        } catch {
+          // Surface original Enhanced HLS error when Classic fallback also fails.
+        }
+      }
+      throw hlsErr;
+    }
+  }
+
+  private async downloadEnhancedHlsMusicVideo(
+    client: ReturnType<Manager["client"]>,
+    videoId: string,
+    dispatch: Awaited<ReturnType<ReturnType<Manager["client"]>["dispatch"]>>,
+    hlsMasterUrl: string,
+    opts: DownloadMusicVideoOptions,
+  ): Promise<DownloadedTrack> {
     const masterResp = await fetchDirectWithFallback({
       label: "mv-master.m3u8",
-      url: dispatch.hlsUrl ?? dispatch.masterUrl,
+      url: hlsMasterUrl,
       directHttp: this.directHttp,
       fallbackHttp: client.http,
       fallbackHeaders: { "User-Agent": client.userAgent },
       signal: opts.signal,
       onTrace: opts.onTrace,
     });
-    const master = parseDualTrackMaster(fromUtf8(masterResp.body), dispatch.hlsUrl ?? dispatch.masterUrl);
+    const master = parseDualTrackMaster(fromUtf8(masterResp.body), hlsMasterUrl);
     const videoVariant = selectVideoVariant(master, opts.videoQuality ?? "best", opts.videoOptions);
     const audioRendition = selectAudioRenditionForVideo(master, videoVariant, opts.audioGroup);
 
@@ -1361,6 +1398,49 @@ export class Downloader {
       hdVideo: videoVariant.height >= 2160 ? 3 : videoVariant.height >= 1080 ? 2 : videoVariant.height >= 720 ? 1 : 0,
     };
 
+    const subtitleRendition =
+      opts.includeSubtitles
+        ? selectSubtitleRendition(master, videoVariant.subtitlesGroup, opts.subtitleLanguage)
+        : undefined;
+    let subtitleCues: SubtitleCue[] = [];
+    const sidecars: DownloadedSidecar[] = [];
+    if (subtitleRendition?.uri) {
+      try {
+        const videoInitDefs = inspectInitDefaults(videoTrack.cleanInit);
+        const mediaOriginMs =
+          videoTrack.fragments.length > 0 && videoInitDefs.timescale > 0
+            ? extractFragmentOriginMs(videoTrack.fragments[0]!, videoInitDefs.timescale)
+            : null;
+        subtitleCues = await fetchHlsWebVtt(subtitleRendition.uri, {
+          http: this.directHttp ?? client.http,
+          headers: { "User-Agent": client.userAgent },
+          signal: opts.signal,
+          webVtt: {
+            mediaOriginMs,
+            maxDurationMs: vMedia.duration > 0 ? Math.round(vMedia.duration * 1000) : undefined,
+          },
+        });
+        for (const fmt of opts.sidecarSubtitles ?? []) {
+          const content = fmt === "srt" ? formatSubtitleSrt(subtitleCues) : formatSubtitleVtt(subtitleCues);
+          if (content) sidecars.push({ format: fmt, extension: fmt, content });
+        }
+      } catch {
+        // Non-fatal: continue muxing MV without subtitles.
+      }
+    }
+
+    const subtitleTracks =
+      subtitleCues.length > 0
+        ? [
+            {
+              cues: subtitleCues,
+              language: subtitleRendition?.language,
+              name: subtitleRendition?.name,
+              trackId: audioTrack ? 3 : 2,
+            },
+          ]
+        : undefined;
+
     const muxerMode: MuxerMode = opts.muxer ?? "progressive";
     let finalData: Uint8Array;
     if (audioTrack) {
@@ -1379,7 +1459,11 @@ export class Downloader {
             { cleanInit: audioTrack.cleanInit, decryptedFragments: audioTrack.fragments, trackId: 2 },
           ],
           tags,
-          { faststart: opts.faststart ?? true, freePaddingBytes: opts.freePaddingBytes },
+          {
+            faststart: opts.faststart ?? true,
+            freePaddingBytes: opts.freePaddingBytes,
+            subtitleTracks,
+          },
         ).data;
       }
     } else if (muxerMode === "fmp4") {
@@ -1388,7 +1472,11 @@ export class Downloader {
       finalData = muxProgressiveMP4(
         [{ cleanInit: videoTrack.cleanInit, decryptedFragments: videoTrack.fragments, trackId: 1 }],
         tags,
-        { faststart: opts.faststart ?? true, freePaddingBytes: opts.freePaddingBytes },
+        {
+          faststart: opts.faststart ?? true,
+          freePaddingBytes: opts.freePaddingBytes,
+          subtitleTracks,
+        },
       ).data;
     }
 
@@ -1422,7 +1510,7 @@ export class Downloader {
       tags,
       data: finalData,
       cover,
-      sidecars: [],
+      sidecars,
     };
   }
 

@@ -1328,6 +1328,19 @@ export function muxProgressiveM4A(
   };
 }
 
+export interface ProgressiveSubtitleCue {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface ProgressiveSubtitleTrackInput {
+  cues: readonly ProgressiveSubtitleCue[];
+  language?: string;
+  name?: string;
+  trackId?: number;
+}
+
 export interface ProgressiveTrackInput {
   cleanInit: Uint8Array;
   decryptedFragments: Uint8Array[];
@@ -1335,20 +1348,102 @@ export interface ProgressiveTrackInput {
   trackId?: number;
 }
 
+export interface ProgressiveMP4MuxOptions extends ProgressiveMuxOptions {
+  /** Interleave chunks across tracks by presentation/decode timestamp (Go #30). Default true. */
+  interleave?: boolean;
+  /** Optional 3GPP `tx3g` timed-text subtitle tracks to mux alongside audio/video (Go #57). */
+  subtitleTracks?: readonly ProgressiveSubtitleTrackInput[];
+}
+
 /**
- * Pure-TS multi-track progressive MP4 defragmenter (supports video + audio Music Videos
- * with `vmhd`/`smhd`, `stss` sync samples, `ctts`, `elst`, sample groups, faststart, and iTunes tags).
+ * Extracts the first `traf/tfdt` decode timestamp in milliseconds from an fMP4 fragment.
+ * Used as `mediaOriginMs` for RFC 8216 `X-TIMESTAMP-MAP` WebVTT rebasing.
+ */
+export function extractFragmentOriginMs(fragment: Uint8Array, timescale: number): number | null {
+  if (!(timescale > 0)) return null;
+  const moof = findChild(fragment, 0, fragment.byteLength, "moof");
+  if (!moof) return null;
+  const traf = findChild(fragment, moof.dataStart, moof.end, "traf");
+  if (!traf) return null;
+  const tfdt = findChild(fragment, traf.dataStart, traf.end, "tfdt");
+  if (!tfdt || tfdt.end - tfdt.dataStart < 8) return null;
+  const version = fragment[tfdt.dataStart]!;
+  const ticks =
+    version === 1 && tfdt.end - tfdt.dataStart >= 12
+      ? u64be(fragment, tfdt.dataStart + 4)
+      : BigInt(u32be(fragment, tfdt.dataStart + 4));
+  return Math.round((Number(ticks) * 1000) / timescale);
+}
+
+function packIso639Lang(lang?: string): number {
+  const clean = (lang ?? "und").trim().toLowerCase().split("-")[0] ?? "und";
+  const iso3Map: Record<string, string> = {
+    en: "eng",
+    zh: "zho",
+    ja: "jpn",
+    ko: "kor",
+    es: "spa",
+    fr: "fra",
+    de: "deu",
+    it: "ita",
+    pt: "por",
+    ru: "rus",
+    ar: "ara",
+  };
+  const code = (clean.length === 3 ? clean : iso3Map[clean] ?? "und").slice(0, 3);
+  const c0 = Math.max(0, Math.min(31, code.charCodeAt(0) - 0x60));
+  const c1 = Math.max(0, Math.min(31, code.charCodeAt(1) - 0x60));
+  const c2 = Math.max(0, Math.min(31, code.charCodeAt(2) - 0x60));
+  return (c0 << 10) | (c1 << 5) | c2;
+}
+
+function buildTx3gStsdBox(): Uint8Array {
+  // Minimal 3GPP tx3g sample entry with Serif font table (ftab).
+  const ftab = writeBox(
+    "ftab",
+    concat(new Uint8Array([0, 1, 0, 1, 5]), utf8("Serif")),
+  );
+  const entryFixed = new Uint8Array(38);
+  putU16be(entryFixed, 6, 1); // data_reference_index
+  entryFixed[12] = 0x01; // horizontal justification (center)
+  entryFixed[13] = 0xff; // vertical justification (bottom)
+  putU16be(entryFixed, 30, 1); // font_id
+  entryFixed[33] = 18; // font_size
+  entryFixed[34] = 0xff; // white RGBA
+  entryFixed[35] = 0xff;
+  entryFixed[36] = 0xff;
+  entryFixed[37] = 0xff;
+  const tx3g = writeBox("tx3g", concat(entryFixed, ftab));
+  const prefix = new Uint8Array(8);
+  putU32be(prefix, 4, 1);
+  return writeBox("stsd", concat(prefix, tx3g));
+}
+
+function encodeTx3gSample(text: string): Uint8Array {
+  const raw = utf8(text);
+  const len = Math.min(0xffff, raw.byteLength);
+  const out = new Uint8Array(2 + len);
+  putU16be(out, 0, len);
+  out.set(raw.subarray(0, len), 2);
+  return out;
+}
+
+/**
+ * Pure-TS multi-track progressive MP4 defragmenter (supports time-interleaved video + audio
+ * Music Videos with `vmhd`/`smhd`, optional `tx3g` subtitle tracks, `stss` sync samples,
+ * `ctts`, `elst`, sample groups, faststart, and iTunes tags).
  */
 export function muxProgressiveMP4(
   tracks: ProgressiveTrackInput[],
   tags?: MP4TrackTags,
-  opts: ProgressiveMuxOptions = {},
+  opts: ProgressiveMP4MuxOptions = {},
 ): ProgressiveMuxResult {
   if (tracks.length === 0) throw new Error("progressive mp4 mux: at least one track is required");
   const faststart = opts.faststart ?? true;
   const repairAlac = opts.repairAlac ?? true;
   const concealAlacEscape = opts.concealAlacEscape ?? true;
   const forceCo64 = opts.forceCo64 ?? false;
+  const interleave = opts.interleave ?? true;
   const freePaddingBytes = opts.freePaddingBytes ?? (faststart ? FASTSTART_FREE_PADDING_BYTES : 0);
 
   const firstMoov = findChild(tracks[0]!.cleanInit, 0, tracks[0]!.cleanInit.byteLength, "moov");
@@ -1360,8 +1455,14 @@ export function muxProgressiveMP4(
 
   const ftyp = buildFtypBox("mp42");
   validatePadding(freePaddingBytes);
-  const mdatChunks: Uint8Array[] = [];
-  let mdatWritten = 0n;
+
+  interface ScheduledChunk {
+    decodeTimeSec: number;
+    trackIdx: number;
+    chunkIdx: number;
+    parts: Uint8Array[];
+    byteLength: number;
+  }
 
   interface BuiltTrack {
     tkhd: TkhdInfo;
@@ -1381,6 +1482,7 @@ export function muxProgressiveMP4(
     groupBoxes: Uint8Array[];
   }
 
+  const scheduledChunks: ScheduledChunk[] = [];
   const builtTracks: BuiltTrack[] = [];
   let maxMovieDur = 0n;
   let repairedAlacPackets = 0;
@@ -1440,6 +1542,8 @@ export function muxProgressiveMP4(
     const alacParams: AlacParams | null = !isVideo && repairAlac ? extractAlacParamsFromInit(cleanInit) : null;
     const alacPacketViews: Uint8Array[] = [];
     const trexDefaults = parseTrexDefaults(cleanInit, moovBox);
+    const mdhdParsedForTiming = parseMdhd(cleanInit, mdhdBox);
+    const trackTimescale = mdhdParsedForTiming.timescale || 1000;
 
     const sampleSizes: number[] = [];
     const sttsCounts: number[] = [];
@@ -1591,10 +1695,17 @@ export function muxProgressiveMP4(
         sampleGroups.collectFragmentTraf(frag, traf, priorSamples, fragSampleCount);
 
         if (fragSampleCount > 0) {
-          chunkRelOffsets.push(mdatWritten);
+          const chunkIdx = chunkSampleCounts.length;
+          chunkRelOffsets.push(0n);
           chunkSampleCounts.push(fragSampleCount);
-          for (const part of fragPayloadParts) mdatChunks.push(part);
-          mdatWritten += BigInt(fragDataBytes);
+          const chunkStartSec = Number(totalDuration) / trackTimescale;
+          scheduledChunks.push({
+            decodeTimeSec: chunkStartSec,
+            trackIdx: tIdx,
+            chunkIdx,
+            parts: fragPayloadParts,
+            byteLength: fragDataBytes,
+          });
         }
       }
     }
@@ -1604,7 +1715,11 @@ export function muxProgressiveMP4(
     }
 
     if (alacParams) {
-      const rep = repairAlacPacketsInPlace(alacPacketViews, alacParams, { concealEscape: concealAlacEscape });
+      const pkg = extractAlacPackageInfo(cleanInit);
+      const rep = repairAlacPacketsInPlace(alacPacketViews, alacParams, {
+        concealEscape: concealAlacEscape,
+        packageInfo: pkg,
+      });
       repairedAlacPackets += rep.patchedPackets;
       alacRepairReport = rep;
     }
@@ -1673,6 +1788,135 @@ export function muxProgressiveMP4(
     });
   }
 
+  // Optional 3GPP tx3g subtitle tracks (Go #57).
+  for (const subInput of opts.subtitleTracks ?? []) {
+    const cleanCues = subInput.cues
+      .filter((c) => c.text.trim() !== "" && c.endMs > c.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+    if (cleanCues.length === 0) continue;
+
+    const subTrackIdx = builtTracks.length;
+    const subTrackId = subInput.trackId ?? Math.max(0, ...builtTracks.map((t) => t.tkhd.trackId)) + 1;
+    const subTimescale = 1000;
+    const subSampleSizes: number[] = [];
+    const subSttsCounts: number[] = [];
+    const subSttsDeltas: number[] = [];
+    const subChunkRelOffsets: bigint[] = [];
+    const subChunkSampleCounts: number[] = [];
+    const appendSubStts = (delta: number) => {
+      const n = subSttsDeltas.length;
+      if (n > 0 && subSttsDeltas[n - 1] === delta) subSttsCounts[n - 1]! += 1;
+      else {
+        subSttsCounts.push(1);
+        subSttsDeltas.push(delta);
+      }
+    };
+
+    let cursorMs = 0;
+    for (const cue of cleanCues) {
+      const start = Math.max(cursorMs, Math.trunc(cue.startMs));
+      const end = Math.max(start + 1, Math.trunc(cue.endMs));
+      if (start > cursorMs) {
+        const empty = encodeTx3gSample("");
+        const cIdx = subChunkSampleCounts.length;
+        subChunkRelOffsets.push(0n);
+        subChunkSampleCounts.push(1);
+        subSampleSizes.push(empty.byteLength);
+        appendSubStts(start - cursorMs);
+        scheduledChunks.push({
+          decodeTimeSec: cursorMs / subTimescale,
+          trackIdx: subTrackIdx,
+          chunkIdx: cIdx,
+          parts: [empty],
+          byteLength: empty.byteLength,
+        });
+        cursorMs = start;
+      }
+      const sample = encodeTx3gSample(cue.text);
+      const cIdx = subChunkSampleCounts.length;
+      subChunkRelOffsets.push(0n);
+      subChunkSampleCounts.push(1);
+      subSampleSizes.push(sample.byteLength);
+      appendSubStts(end - start);
+      scheduledChunks.push({
+        decodeTimeSec: start / subTimescale,
+        trackIdx: subTrackIdx,
+        chunkIdx: cIdx,
+        parts: [sample],
+        byteLength: sample.byteLength,
+      });
+      cursorMs = end;
+    }
+
+    const subMovieDur = mulDivRound(BigInt(cursorMs), BigInt(movieTimescale), BigInt(subTimescale));
+    if (subMovieDur > maxMovieDur) maxMovieDur = subMovieDur;
+    const tkhdTail = new Uint8Array(60);
+    // Identity matrix (0x00010000 at diagonal entries 0, 4, 0x40000000 at 8).
+    putU32be(tkhdTail, 16, 0x00010000);
+    putU32be(tkhdTail, 32, 0x00010000);
+    putU32be(tkhdTail, 48, 0x40000000);
+    const subTkhd: TkhdInfo = {
+      flags: 0x000003,
+      creationTime: mvhd.creationTime,
+      modificationTime: mvhd.modificationTime,
+      trackId: subTrackId,
+      duration: subMovieDur,
+      tail: tkhdTail,
+    };
+    const subMdhd: MdhdInfo = {
+      flags: 0,
+      creationTime: mvhd.creationTime,
+      modificationTime: mvhd.modificationTime,
+      timescale: subTimescale,
+      duration: BigInt(cursorMs),
+      lang: packIso639Lang(subInput.language),
+    };
+    const hdlrName = utf8((subInput.name || "SubtitleHandler") + "\0");
+    const hdlrBody = new Uint8Array(24 + hdlrName.byteLength);
+    hdlrBody.set(utf8("sbtl"), 8);
+    hdlrBody.set(hdlrName, 24);
+    const dinf = writeBox(
+      "dinf",
+      writeBox(
+        "dref",
+        concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), writeBox("url ", new Uint8Array([0, 0, 0, 1]))),
+      ),
+    );
+    builtTracks.push({
+      tkhd: subTkhd,
+      mdhd: subMdhd,
+      hdlrRaw: writeBox("hdlr", hdlrBody),
+      mediaHeaderBox: writeBox("nmhd", new Uint8Array(4)),
+      dinf,
+      stsd: buildTx3gStsdBox(),
+      stts: encodeStts(subSttsCounts, subSttsDeltas),
+      ctts: null,
+      stss: null,
+      stsc: encodeStsc(subChunkSampleCounts),
+      stsz: encodeStsz(subSampleSizes),
+      chunkRelOffsets: subChunkRelOffsets,
+      outEdts: null,
+      trakUdtaRaw: null,
+      groupBoxes: [],
+    });
+  }
+
+  // Interleave chunks across tracks by presentation/decode timestamp (Go #30).
+  if (interleave && builtTracks.length > 1) {
+    scheduledChunks.sort((a, b) => {
+      if (a.decodeTimeSec !== b.decodeTimeSec) return a.decodeTimeSec - b.decodeTimeSec;
+      if (a.trackIdx !== b.trackIdx) return a.trackIdx - b.trackIdx;
+      return a.chunkIdx - b.chunkIdx;
+    });
+  }
+  const mdatChunks: Uint8Array[] = [];
+  let mdatWritten = 0n;
+  for (const ch of scheduledChunks) {
+    builtTracks[ch.trackIdx]!.chunkRelOffsets[ch.chunkIdx] = mdatWritten;
+    for (const part of ch.parts) mdatChunks.push(part);
+    mdatWritten += BigInt(ch.byteLength);
+  }
+
   mvhd.timescale = movieTimescale;
   mvhd.duration = maxMovieDur;
   normalizeMvhdHeader(mvhd);
@@ -1683,7 +1927,19 @@ export function muxProgressiveMP4(
   const existingMoovUdta = existingMoovUdtaBox
     ? tracks[0]!.cleanInit.slice(existingMoovUdtaBox.start, existingMoovUdtaBox.end)
     : undefined;
-  const udta = tags ? buildUdtaMetaBox(tags, existingMoovUdta) : compactUdta(existingMoovUdta);
+  let effectiveTags = tags;
+  if (effectiveTags && (opts.embedAlacBrokenTag ?? true) && alacRepairReport) {
+    const brokenTag = formatAlacBrokenTag(alacRepairReport, {
+      by: opts.alacBrokenBy ?? "amcore-hiro-ts",
+    });
+    if (brokenTag) {
+      effectiveTags = {
+        ...effectiveTags,
+        custom: { ...(effectiveTags.custom ?? {}), [MP4_ALAC_BROKEN_KEY]: brokenTag },
+      };
+    }
+  }
+  const udta = effectiveTags ? buildUdtaMetaBox(effectiveTags, existingMoovUdta) : compactUdta(existingMoovUdta);
 
   const buildMoov = (mdatDataOffset: bigint): Uint8Array => {
     const traks = builtTracks.map((bt) => {
