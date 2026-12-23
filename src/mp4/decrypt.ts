@@ -123,9 +123,22 @@ export function parseTencEntries(init: Uint8Array): Map<number, TencInfo> {
   return out;
 }
 
-/** Parses per-sample IVs and subsample encryption ranges from a `senc` box. */
+const PIFF_SENC_UUID = new Uint8Array([
+  0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14,
+  0xa2, 0x44, 0x6c, 0x42, 0x7c, 0x64, 0x8d, 0xf4,
+]);
+
+function isPiffSencUuid(buf: Uint8Array, b: Box): boolean {
+  if (b.type !== "uuid" || b.end - b.dataStart < 24) return false;
+  for (let i = 0; i < 16; i++) {
+    if (buf[b.dataStart + i] !== PIFF_SENC_UUID[i]) return false;
+  }
+  return true;
+}
+
+/** Parses per-sample IVs and subsample encryption ranges from a standard or PIFF UUID `senc` box. */
 export function parseSenc(buf: Uint8Array, senc: Box, ivSize = 16): SencEntry[] {
-  const p = senc.dataStart;
+  const p = isPiffSencUuid(buf, senc) ? senc.dataStart + 16 : senc.dataStart;
   if (senc.end - p < 8) return [];
   const flags = u32be(buf, p) & 0xffffff;
   const count = u32be(buf, p + 4);
@@ -902,8 +915,8 @@ export function decryptFragmentDetailed(
         const trafParts: Uint8Array[] = [];
 
         eachBox(fragment, child.dataStart, child.end, (tb) => {
-          if (tb.type === "senc") {
-            sencBox = tb;
+          if (tb.type === "senc" || isPiffSencUuid(fragment, tb)) {
+            if (!sencBox || tb.type === "senc") sencBox = tb;
             return;
           }
           if (tb.type === "saiz" || tb.type === "saio") return;
@@ -960,7 +973,13 @@ export function decryptFragmentDetailed(
       for (const traf of pendingTrafList) {
         const effectiveDesc = traf.descIndex || keys.defaultDescIndex || 1;
         const km = keys.byDescIndex.get(effectiveDesc) ?? keys.fallback;
-        const tenc = keys.tencByDescIndex?.get(effectiveDesc) ?? keys.tencByDescIndex?.values().next().value;
+        // Preserve per-stsd tenc IV parameters so multi-entry stsd fragments with desc > 1
+        // do not inherit stsd[1]'s constant IV or per-sample IV size (Go #55).
+        const tenc =
+          keys.tencByDescIndex?.get(effectiveDesc) ??
+          (effectiveDesc === 1 && keys.tencByDescIndex?.size === 1
+            ? keys.tencByDescIndex.values().next().value
+            : undefined);
         const ivSize = tenc ? tenc.ivSize : 16;
         const defaultIv = km.iv.byteLength > 0 ? km.iv : tenc?.constantIv && tenc.constantIv.byteLength > 0 ? tenc.constantIv : new Uint8Array(16);
         const cryptBlocks = tenc?.cryptByteBlock ?? 0;

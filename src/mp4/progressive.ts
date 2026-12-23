@@ -5,7 +5,10 @@ import { concat, putU16be, putU32be, putU64be, toHex, u16be, u32be, u64be, utf8 
 import { repairAlacPacketsInPlace } from "./alac-conceal.js";
 import {
   createEmptyAlacRepairReport,
+  extractAlacPackageInfo,
   extractAlacParamsFromInit,
+  formatAlacBrokenTag,
+  MP4_ALAC_BROKEN_KEY,
   type AlacParams,
   type AlacRepairReport,
 } from "./alacfix.js";
@@ -1001,6 +1004,10 @@ export interface ProgressiveMuxOptions {
   repairAlac?: boolean;
   /** Conceal upstream-damaged ALAC escape frames via bilateral VAR(16)/AR(24). Default true. */
   concealAlacEscape?: boolean;
+  /** Embed Hiro/AMDL-compatible `----:com.apple.iTunes:AlacBroken` diagnostic tag on damaged ALAC tracks. Default true. */
+  embedAlacBrokenTag?: boolean;
+  /** Tool identifier placed in `by=` of `AlacBroken` tag. Default `"amcore-hiro-ts"`. */
+  alacBrokenBy?: string;
 }
 
 export interface ProgressiveMuxResult {
@@ -1203,10 +1210,19 @@ export function muxProgressiveM4A(
   let alacRepairReport: AlacRepairReport | undefined;
   let repairedAlacPackets = 0;
   if (alacParams) {
+    const pkg = extractAlacPackageInfo(cleanInit);
     alacRepairReport =
       alacPacketViews.length > 0
-        ? repairAlacPacketsInPlace(alacPacketViews, alacParams, { concealEscape: concealAlacEscape })
-        : createEmptyAlacRepairReport(alacParams.maxSamplesPerFrame);
+        ? repairAlacPacketsInPlace(alacPacketViews, alacParams, {
+            concealEscape: concealAlacEscape,
+            packageInfo: pkg,
+          })
+        : createEmptyAlacRepairReport(
+            alacParams.maxSamplesPerFrame,
+            alacParams.sampleSize,
+            alacParams.sampleRate,
+            pkg,
+          );
     repairedAlacPackets = alacRepairReport.patchedPackets;
   }
 
@@ -1269,7 +1285,19 @@ export function muxProgressiveM4A(
   const existingMoovUdta = existingMoovUdtaBox
     ? cleanInit.slice(existingMoovUdtaBox.start, existingMoovUdtaBox.end)
     : undefined;
-  const udta = buildUdtaMetaBox(tags, existingMoovUdta);
+  let effectiveTags = tags;
+  if ((opts.embedAlacBrokenTag ?? true) && alacRepairReport) {
+    const brokenTag = formatAlacBrokenTag(alacRepairReport, {
+      by: opts.alacBrokenBy ?? "amcore-hiro-ts",
+    });
+    if (brokenTag) {
+      effectiveTags = {
+        ...tags,
+        custom: { ...(tags.custom ?? {}), [MP4_ALAC_BROKEN_KEY]: brokenTag },
+      };
+    }
+  }
+  const udta = buildUdtaMetaBox(effectiveTags, existingMoovUdta);
 
   const buildMoov = (mdatDataOffset: bigint): Uint8Array => {
     const stbl = writeBox(

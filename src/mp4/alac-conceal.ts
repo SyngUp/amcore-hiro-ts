@@ -4,12 +4,14 @@
 
 import {
   alacNeedsRepair,
+  alacPacketVerdict,
   alacRiceHistory,
   createEmptyAlacRepairReport,
   inspectAlacPacket,
   isAlacDamagedEscape,
   isAlacInvisibleDamagedEscape,
   patchAlacPacketTerminator,
+  type AlacPackageInfo,
   type AlacParams,
   type AlacRepairReport,
 } from "./alacfix.js";
@@ -278,7 +280,7 @@ export function decodeAlacPacketPrefix(
       const q = r.read(4);
       const rm = r.read(3);
       const ord = r.read(5);
-      if (q === 0 || ord >= params.maxSamplesPerFrame) return null;
+      if (ord !== 0 && ord !== 31 && (q === 0 || ord >= params.maxSamplesPerFrame)) return null;
       const c = new Int16Array(ord);
       for (let k = 0; k < ord; k++) c[k] = signExtend(r.read(16), 16);
       lpcQuant.push(q);
@@ -811,38 +813,52 @@ export function concealAlacEscapePacket(
 export function repairAlacPacketsInPlace(
   packets: Uint8Array[],
   params: AlacParams,
-  opts: { concealEscape?: boolean } = {},
+  opts: { concealEscape?: boolean; packageInfo?: Partial<AlacPackageInfo> } = {},
 ): AlacRepairReport {
   const concealEscape = opts.concealEscape ?? true;
-  const report = createEmptyAlacRepairReport(params.maxSamplesPerFrame);
+  const report = createEmptyAlacRepairReport(
+    params.maxSamplesPerFrame,
+    params.sampleSize,
+    params.sampleRate,
+    opts.packageInfo,
+  );
   report.totalPackets = packets.length;
 
   for (let i = 0; i < packets.length; i++) {
     const pkt = packets[i]!;
     const st = inspectAlacPacket(pkt, params);
+    if (st.bodyEndBit < 0) continue;
     if (st.isEscape) report.escapeFrames++;
 
+    const verdict = alacPacketVerdict(pkt, st, params);
     const damaged = isAlacDamagedEscape(st);
+    let patched = false;
+
     if (damaged) {
       report.damagedEscapeFrames++;
       report.bitPerfect = false;
       if (isAlacInvisibleDamagedEscape(st)) report.invisibleDamagedFrames++;
-      report.damagedFrameIndices.push(i + 1);
       if (concealEscape) {
         const nextPkt = i + 1 < packets.length ? packets[i + 1]! : null;
         if (concealAlacEscapePacket(pkt, nextPkt, params)) {
           report.concealedEscapeFrames++;
           report.patchedPackets++;
-          continue;
+          patched = true;
         }
       }
     }
 
-    if (alacNeedsRepair(st)) {
+    if (!patched && alacNeedsRepair(st)) {
       if (patchAlacPacketTerminator(pkt, st.bodyEndBit)) {
         report.patchedPackets++;
-        if (!damaged) report.damagedFrameIndices.push(i + 1);
+        patched = true;
       }
+    }
+
+    if (damaged || patched) {
+      if (verdict === "oversize") report.oversizeFrames++;
+      report.damagedFrameIndices.push(i + 1);
+      report.damagedFrames.push({ index: i + 1, verdict });
     }
   }
   return report;

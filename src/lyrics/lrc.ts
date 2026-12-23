@@ -74,22 +74,57 @@ function formatSegments(fallbackText: string, segments: TextSegment[], wordTimin
   if (!wordTiming || !segments.some((s) => s.hasBegin)) {
     return fallbackText;
   }
-  let buf = "";
-  let lastEnd = 0;
+  let lastTimedIdx = -1;
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i]!.hasBegin) lastTimedIdx = i;
+  }
+  let headRaw = "";
+  let tailRaw = "";
+  let lastStart = 0;
+  let maxEnd = 0;
+  let hasStart = false;
   let hasEnd = false;
-  for (const seg of segments) {
-    if (!seg.hasBegin) {
-      buf += seg.text;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (i > lastTimedIdx) {
+      tailRaw += seg.text;
       continue;
     }
-    buf += `<${formatLrcTime(seg.startMs)}>${seg.text}`;
+    if (!seg.hasBegin) {
+      headRaw += seg.text;
+      continue;
+    }
+    // Keep inline ELRC timestamps monotonically non-decreasing even when
+    // overlapping background vocals (x-bg) start earlier than preceding main vocals.
+    let emittedStart = seg.startMs;
+    if (hasStart && emittedStart < lastStart) {
+      emittedStart = lastStart;
+    }
+    lastStart = emittedStart;
+    hasStart = true;
+
+    headRaw += `<${formatLrcTime(emittedStart)}>${seg.text}`;
     if (seg.hasEnd) {
-      lastEnd = seg.endMs;
-      hasEnd = true;
+      const end = Math.max(seg.endMs, emittedStart);
+      if (!hasEnd || end > maxEnd) {
+        maxEnd = end;
+        hasEnd = true;
+      }
     }
   }
-  let line = collapseSpace(buf);
-  if (hasEnd) line += `<${formatLrcTime(lastEnd)}>`;
+
+  let line = collapseSpace(headRaw);
+  if (hasEnd) {
+    if (hasStart && maxEnd < lastStart) maxEnd = lastStart;
+    line += `<${formatLrcTime(maxEnd)}>`;
+  }
+  const tailClean = collapseSpace(tailRaw);
+  if (tailClean) {
+    const headEndsSpace = headRaw.length > 0 && /\s$/.test(headRaw);
+    const tailStartsSpace = /^\s/.test(tailRaw);
+    line += headEndsSpace || tailStartsSpace ? ` ${tailClean}` : tailClean;
+  }
   return line;
 }
 
@@ -113,8 +148,10 @@ export function formatLRC(doc: LyricsDocument | null, opts: LRCOptions = {}): st
     ? selectLocalizedTrack(doc.transliterations, opts.scriptLanguage)
     : undefined;
 
+  const sortedLines = [...doc.lines].sort((a, b) => a.startMs - b.startMs);
+
   const out: string[] = [];
-  for (const l of doc.lines) {
+  for (const l of sortedLines) {
     let fullText = l.fullText;
     let segments = l.segments;
     if (replacementTrack && l.key) {

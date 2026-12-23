@@ -8,7 +8,7 @@ import { compactUdta, metaChildStart, paddedMoovParts } from "./metadata.js";
 
 export type ItunesAdvisory = 0 | 1 | 2; // 0=none, 1=explicit, 2=clean
 export type MP4IntegerId = number | bigint;
-export type MP4PictureFormat = "auto" | "jpeg" | "png";
+export type MP4PictureFormat = "auto" | "jpeg" | "png" | "gif" | "bmp";
 
 export interface MP4Picture {
   format?: MP4PictureFormat;
@@ -170,14 +170,63 @@ function integerDataAtom(fourCC: string, value: bigint, minBytes: 4 | 8 = 4): Ui
 function detectPictureDataType(pic: MP4Picture): number {
   if (pic.format === "png") return 0x0e;
   if (pic.format === "jpeg") return 0x0d;
+  if (pic.format === "gif") return 0x0c;
+  if (pic.format === "bmp") return 0x1b;
   const d = pic.data;
-  const isPng =
-    d.byteLength >= 4 &&
+  if (
+    d.byteLength >= 8 &&
     d[0] === 0x89 &&
     d[1] === 0x50 &&
     d[2] === 0x4e &&
-    d[3] === 0x47;
-  return isPng ? 0x0e : 0x0d;
+    d[3] === 0x47 &&
+    d[4] === 0x0d &&
+    d[5] === 0x0a &&
+    d[6] === 0x1a &&
+    d[7] === 0x0a
+  ) {
+    return 0x0e;
+  }
+  if (
+    d.byteLength >= 6 &&
+    d[0] === 0x47 &&
+    d[1] === 0x49 &&
+    d[2] === 0x46 &&
+    d[3] === 0x38 &&
+    (d[4] === 0x37 || d[4] === 0x39) &&
+    d[5] === 0x61
+  ) {
+    return 0x0c;
+  }
+  if (d.byteLength >= 2 && d[0] === 0x42 && d[1] === 0x4d) {
+    return 0x1b;
+  }
+  return 0x0d;
+}
+
+function decodeItunesText(typeIndicator: number, value: Uint8Array): string | null {
+  switch (typeIndicator) {
+    case 0x00: // implicit
+    case 0x01: // UTF-8
+    case 0x04: // UTF-8 sort
+    case 0x06: // HTML
+    case 0x07: // XML
+    case 0x09: // ISRC
+    case 0x0a: // MI3P
+    case 0x0f: // URL
+    case 0x19: // UPC
+      return fromUtf8(value);
+    case 0x02: // UTF-16BE
+    case 0x05: { // UTF-16BE sort
+      if (value.byteLength % 2 !== 0) return null;
+      let start = 0;
+      if (value.byteLength >= 2 && value[0] === 0xfe && value[1] === 0xff) {
+        start = 2;
+      }
+      return new TextDecoder("utf-16be").decode(value.subarray(start));
+    }
+    default:
+      return null;
+  }
 }
 
 function picturesAtom(pictures: readonly MP4Picture[]): Uint8Array | null {
@@ -192,7 +241,7 @@ function picturesAtom(pictures: readonly MP4Picture[]): Uint8Array | null {
 
 function freeformAtom(name: string, values: string[]): Uint8Array {
   const meanPayload = concat(new Uint8Array(4), utf8("com.apple.iTunes"));
-  const namePayload = concat(new Uint8Array(4), utf8(name.toUpperCase()));
+  const namePayload = concat(new Uint8Array(4), utf8(name.trim()));
   const parts: Uint8Array[] = [boxStr("mean", meanPayload), boxStr("name", namePayload)];
   for (const v of values) parts.push(dataAtom(0x01, utf8(v)));
   return boxStr("----", concat(...parts));
@@ -339,16 +388,18 @@ export function buildIlstBox(
     atoms.push(genreId3Atom(tags.genreId3));
   }
 
-  // Case-insensitive lookup map for multiCustom extras
-  const multiByUpper = new Map<string, string[]>();
+  // Case-insensitive lookup map for multiCustom extras while preserving canonical key casing
+  const multiByUpper = new Map<string, { name: string; vals: string[] }>();
   if (tags.multiCustom) {
     for (const [rawKey, vals] of Object.entries(tags.multiCustom)) {
-      const key = rawKey.toUpperCase();
+      const trimmedKey = rawKey.trim();
+      const fold = trimmedKey.toUpperCase();
+      if (!fold) continue;
       const clean = vals.map((s) => s.trim()).filter(Boolean);
       if (clean.length === 0) continue;
-      const existing = multiByUpper.get(key);
-      if (existing) existing.push(...clean);
-      else multiByUpper.set(key, clean);
+      const existing = multiByUpper.get(fold);
+      if (existing) existing.vals.push(...clean);
+      else multiByUpper.set(fold, { name: trimmedKey, vals: clean });
     }
   }
 
@@ -356,22 +407,23 @@ export function buildIlstBox(
   if (tags.custom) {
     for (const [rawKey, rawVal] of Object.entries(tags.custom)) {
       const val = rawVal?.trim();
-      if (!val) continue;
-      const key = rawKey.toUpperCase();
-      if (writtenCustom.has(key)) continue;
-      const extras = multiByUpper.get(key) ?? [];
-      atoms.push(freeformAtom(key, [val, ...extras]));
-      writtenCustom.add(key);
+      const trimmedKey = rawKey.trim();
+      if (!val || !trimmedKey) continue;
+      const fold = trimmedKey.toUpperCase();
+      if (writtenCustom.has(fold)) continue;
+      const extras = multiByUpper.get(fold)?.vals ?? [];
+      atoms.push(freeformAtom(trimmedKey, [val, ...extras]));
+      writtenCustom.add(fold);
     }
   }
   if (tags.barcode?.trim() && !writtenCustom.has("BARCODE")) {
     atoms.push(freeformAtom("BARCODE", [tags.barcode.trim()]));
     writtenCustom.add("BARCODE");
   }
-  for (const [key, vals] of multiByUpper) {
-    if (writtenCustom.has(key)) continue;
-    atoms.push(freeformAtom(key, vals));
-    writtenCustom.add(key);
+  for (const [fold, entry] of multiByUpper) {
+    if (writtenCustom.has(fold)) continue;
+    atoms.push(freeformAtom(entry.name, entry.vals));
+    writtenCustom.add(fold);
   }
 
   const covr = picturesAtom(normalizePictures(tags));
@@ -479,23 +531,27 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
       const values: string[] = [];
       eachBox(mp4OrMoov, atom.dataStart, atom.end, (child) => {
         if (child.type === "mean" && child.dataStart + 4 <= child.end) {
-          mean = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end));
+          mean = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end)).trim();
         } else if (child.type === "name" && child.dataStart + 4 <= child.end) {
-          name = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end)).toUpperCase();
+          name = fromUtf8(mp4OrMoov.subarray(child.dataStart + 4, child.end)).trim();
         } else if (child.type === "data" && child.dataStart + 8 <= child.end) {
-          values.push(fromUtf8(mp4OrMoov.subarray(child.dataStart + 8, child.end)));
+          const dt = u32be(mp4OrMoov, child.dataStart);
+          const text = decodeItunesText(dt, mp4OrMoov.subarray(child.dataStart + 8, child.end));
+          if (text !== null) values.push(text);
         }
       });
-      if (mean && mean !== "com.apple.iTunes") continue;
+      if (mean && mean.toLowerCase() !== "com.apple.itunes") continue;
       if (name && values.length > 0) {
-        if (custom[name] === undefined) {
+        const fold = name.toUpperCase();
+        const existingKey = Object.keys(custom).find((k) => k.toUpperCase() === fold);
+        if (existingKey === undefined) {
           custom[name] = values[0]!;
           if (values.length > 1) {
             multiCustom[name] = values.slice(1);
           }
         } else {
-          if (!multiCustom[name]) multiCustom[name] = [];
-          multiCustom[name]!.push(...values);
+          if (!multiCustom[existingKey]) multiCustom[existingKey] = [];
+          multiCustom[existingKey]!.push(...values);
         }
       }
       continue;
@@ -507,7 +563,16 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
         const typeInd = u32be(mp4OrMoov, child.dataStart);
         const data = mp4OrMoov.slice(child.dataStart + 8, child.end);
         if (data.byteLength === 0) return;
-        const format: MP4PictureFormat = typeInd === 0x0e ? "png" : typeInd === 0x0d ? "jpeg" : "auto";
+        const format: MP4PictureFormat =
+          typeInd === 0x0e
+            ? "png"
+            : typeInd === 0x0d
+              ? "jpeg"
+              : typeInd === 0x0c
+                ? "gif"
+                : typeInd === 0x1b
+                  ? "bmp"
+                  : "auto";
         pictures.push({ format, data });
       });
       continue;
@@ -517,72 +582,115 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
     if (!KNOWN_ILST_FOURCCS.has(fourCC)) continue;
     const d = readDataSubAtom(mp4OrMoov, atom);
     if (!d) continue;
-    const { value } = d;
+    const { typeIndicator, value } = d;
+    const textVal = () => decodeItunesText(typeIndicator, value);
 
     switch (fourCC) {
-      case "\xa9nam":
-        tags.title = fromUtf8(value);
+      case "\xa9nam": {
+        const s = textVal();
+        if (s !== null) tags.title = s;
         break;
-      case "sonm":
-        tags.titleSort = fromUtf8(value);
+      }
+      case "sonm": {
+        const s = textVal();
+        if (s !== null) tags.titleSort = s;
         break;
-      case "\xa9alb":
-        tags.album = fromUtf8(value);
+      }
+      case "\xa9alb": {
+        const s = textVal();
+        if (s !== null) tags.album = s;
         break;
-      case "soal":
-        tags.albumSort = fromUtf8(value);
+      }
+      case "soal": {
+        const s = textVal();
+        if (s !== null) tags.albumSort = s;
         break;
-      case "aART":
-        tags.albumArtist = fromUtf8(value);
+      }
+      case "aART": {
+        const s = textVal();
+        if (s !== null) tags.albumArtist = s;
         break;
-      case "soaa":
-        tags.albumArtistSort = fromUtf8(value);
+      }
+      case "soaa": {
+        const s = textVal();
+        if (s !== null) tags.albumArtistSort = s;
         break;
-      case "\xa9ART":
-        tags.artist = fromUtf8(value);
+      }
+      case "\xa9ART": {
+        const s = textVal();
+        if (s !== null) tags.artist = s;
         break;
-      case "soar":
-        tags.artistSort = fromUtf8(value);
+      }
+      case "soar": {
+        const s = textVal();
+        if (s !== null) tags.artistSort = s;
         break;
-      case "\xa9cmt":
-        tags.comment = fromUtf8(value);
+      }
+      case "\xa9cmt": {
+        const s = textVal();
+        if (s !== null) tags.comment = s;
         break;
-      case "\xa9wrt":
-        tags.composer = fromUtf8(value);
+      }
+      case "\xa9wrt": {
+        const s = textVal();
+        if (s !== null) tags.composer = s;
         break;
-      case "soco":
-        tags.composerSort = fromUtf8(value);
+      }
+      case "soco": {
+        const s = textVal();
+        if (s !== null) tags.composerSort = s;
         break;
-      case "cprt":
-        tags.copyright = fromUtf8(value);
+      }
+      case "cprt": {
+        const s = textVal();
+        if (s !== null) tags.copyright = s;
         break;
-      case "\xa9lyr":
-        tags.lyrics = fromUtf8(value);
+      }
+      case "\xa9lyr": {
+        const s = textVal();
+        if (s !== null) tags.lyrics = s;
         break;
-      case "\xa9gen":
-        tags.genre = fromUtf8(value);
+      }
+      case "\xa9gen": {
+        const s = textVal();
+        if (s !== null) tags.genre = s;
         break;
-      case "desc":
-        tags.description = fromUtf8(value);
+      }
+      case "desc": {
+        const s = textVal();
+        if (s !== null) tags.description = s;
         break;
-      case "\xa9pub":
-        tags.publisher = fromUtf8(value);
+      }
+      case "\xa9pub": {
+        const s = textVal();
+        if (s !== null) tags.publisher = s;
         break;
-      case "\xa9con":
-        tags.conductor = fromUtf8(value);
+      }
+      case "\xa9con": {
+        const s = textVal();
+        if (s !== null) tags.conductor = s;
         break;
-      case "\xa9nrt":
-        tags.narrator = fromUtf8(value);
+      }
+      case "\xa9nrt": {
+        const s = textVal();
+        if (s !== null) tags.narrator = s;
         break;
-      case "purd":
-        tags.purchaseDate = fromUtf8(value);
+      }
+      case "purd": {
+        const s = textVal();
+        if (s !== null) tags.purchaseDate = s;
         break;
-      case "\xa9trk":
-        tags.trackTitle = fromUtf8(value);
+      }
+      case "\xa9trk": {
+        const s = textVal();
+        if (s !== null) tags.trackTitle = s;
         break;
-      case "\xa9day":
-        tags.date = fromUtf8(value);
+      }
+      case "\xa9day": {
+        const s = textVal();
+        if (s !== null) tags.date = s;
         break;
+      }
       case "rtng":
         if (value.byteLength >= 1) {
           const v = value[0]!;
@@ -608,16 +716,12 @@ export function readMP4Tags(mp4OrMoov: Uint8Array): MP4TrackTags {
         if (value.byteLength >= 2) tags.genreId3 = u16be(value, 0);
         break;
       case "trkn":
-        if (value.byteLength >= 6) {
-          tags.trackNumber = u16be(value, 2);
-          tags.trackTotal = u16be(value, 4);
-        }
+        if (value.byteLength >= 4) tags.trackNumber = u16be(value, 2);
+        if (value.byteLength >= 6) tags.trackTotal = u16be(value, 4);
         break;
       case "disk":
-        if (value.byteLength >= 6) {
-          tags.discNumber = u16be(value, 2);
-          tags.discTotal = u16be(value, 4);
-        }
+        if (value.byteLength >= 4) tags.discNumber = u16be(value, 2);
+        if (value.byteLength >= 6) tags.discTotal = u16be(value, 4);
         break;
       case "plID":
         tags.itunesAlbumId = decodeSignedIntegerId(value);
@@ -669,10 +773,12 @@ export function readMP4Lyrics(mp4Bytes: Uint8Array): { lyrics: string; ok: boole
       const atom = readBox(mp4Bytes, off, ilst.end);
       if (readFourCCLatin1(mp4Bytes, atom.start + 4) === "\xa9lyr") {
         const d = readDataSubAtom(mp4Bytes, atom);
-        if (!d || d.typeIndicator !== 1 || d.value.byteLength > MAX_READABLE_LYRICS_ATOM_BYTES) {
+        if (!d || d.value.byteLength > MAX_READABLE_LYRICS_ATOM_BYTES) {
           return { lyrics: "", ok: false };
         }
-        return { lyrics: fromUtf8(d.value), ok: true };
+        const decoded = decodeItunesText(d.typeIndicator, d.value);
+        if (decoded === null) return { lyrics: "", ok: false };
+        return { lyrics: decoded, ok: true };
       }
       off = atom.end;
     }
@@ -700,6 +806,7 @@ function replacedMDTAIndices(udta: Uint8Array, tags: MP4TrackTags, deleted: Read
     ["composer", ["composer"]], ["genre", ["genre", "genreId3"]], ["lyrics", ["lyrics"]],
     ["date", ["date", "year"]], ["track", ["trackNumber", "trackTotal"]], ["disc", ["discNumber", "discTotal"]],
     ["comment", ["comment"]], ["description", ["description"]], ["copyright", ["copyright"]], ["publisher", ["publisher"]],
+    ["compilation", ["compilation"]],
   ]);
   let off = keys.dataStart + 8;
   if (off > keys.end) throw new Error("mp4: truncated keys table");
@@ -749,7 +856,7 @@ function collectIlstExtras(udta: Uint8Array, input: MP4TrackTags, deleted: Reado
           mean = fromUtf8(udta.subarray(child.dataStart + 4, child.end));
         }
       });
-      if (mean && mean !== "com.apple.iTunes") unknown.push(udta.subarray(atom.start, atom.end));
+      if (mean && mean.toLowerCase() !== "com.apple.itunes") unknown.push(udta.subarray(atom.start, atom.end));
     }
   });
   return { tags, unknown };

@@ -69,6 +69,8 @@ export interface LyricLine {
 }
 
 export interface LyricsDocument {
+  /** Local name of the XML root element (e.g. "tt"), empty for plain-text documents. */
+  rootTag?: string;
   timing: TimingMode;
   language: string;
   agents: Agent[];

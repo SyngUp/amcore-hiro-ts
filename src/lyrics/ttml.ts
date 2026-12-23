@@ -24,10 +24,12 @@ export function ttmlSidecar(raw: string): string {
   if (!isTTML(raw)) return "";
   try {
     const doc = parseTTML(raw);
-    if (doc.timing === "none") return "";
+    if (doc.rootTag !== "tt" || doc.timing === "none" || !doc.lines.some((l) => l.hasBegin)) {
+      return "";
+    }
     return raw;
   } catch {
-    return raw;
+    return "";
   }
 }
 
@@ -66,6 +68,12 @@ export function parseTimestampMs(raw: string): number {
   if (!s) throw new Error("lyrics: empty timestamp");
   if (s.endsWith("ms")) {
     return parseScaledDecimalMs(s.slice(0, -2), 1);
+  }
+  if (s.endsWith("h")) {
+    return parseScaledDecimalMs(s.slice(0, -1), 3_600_000);
+  }
+  if (s.endsWith("m")) {
+    return parseScaledDecimalMs(s.slice(0, -1), 60_000);
   }
   if (s.endsWith("s")) s = s.slice(0, -1);
   const parts = s.split(":");
@@ -162,11 +170,13 @@ function parseXmlTree(src: string): XmlNode | null {
     if (lt < 0) {
       const txt = decodeXmlEntities(src.slice(i));
       if (stack.length > 0 && txt) stack[stack.length - 1]!.content.push({ text: txt });
+      else if (txt.trim() !== "") throw new Error("lyrics: unexpected text outside root XML element");
       break;
     }
     if (lt > i) {
       const txt = decodeXmlEntities(src.slice(i, lt));
       if (stack.length > 0 && txt) stack[stack.length - 1]!.content.push({ text: txt });
+      else if (txt.trim() !== "") throw new Error("lyrics: unexpected text outside root XML element");
     }
 
     if (src.startsWith("<!--", lt)) {
@@ -238,6 +248,7 @@ function parseXmlTree(src: string): XmlNode | null {
       children: [],
     };
     if (stack.length === 0) {
+      if (root !== null) throw new Error("lyrics: multiple root XML elements");
       root = node;
     } else {
       const parent = stack[stack.length - 1]!;
@@ -657,6 +668,7 @@ export function parseTTML(raw: string): LyricsDocument {
   }
 
   return {
+    rootTag: root.tag,
     timing,
     language,
     agents,
