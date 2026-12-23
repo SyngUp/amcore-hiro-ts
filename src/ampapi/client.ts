@@ -4,13 +4,18 @@
 import { sha256 } from "../crypto/sha256.js";
 import { RequestGate, type RequestPriority } from "../net/gate.js";
 import { assertAllowedCredentialURL, fetchDirectWithFallback, header, type HttpClient, type RouteTraceEntry } from "../net/http.js";
-import { fromB64, fromUtf8, toHex, utf8 } from "../util/bytes.js";
+import { fromB64, fromUtf8, toB64, toHex, utf8 } from "../util/bytes.js";
 import { CoreError } from "../util/errors.js";
 import { formatArtworkUrl, storefrontCountryCode, type AppleMusicUrlType } from "./url.js";
 
 export const DEFAULT_API_BASE = "https://amp-api.music.apple.com";
 export const DEFAULT_WEB_PLAYER_BASE = "https://music.apple.com";
 export const DEFAULT_WEB_PLAYBACK_URL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
+export const DEFAULT_WEB_PLAYBACK_LICENSE_URL =
+  "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense";
+export const KEY_SYSTEM_FAIRPLAY = "com.apple.fps";
+export const KEY_SYSTEM_WIDEVINE = "com.widevine.alpha";
+export const KEY_SYSTEM_PLAYREADY = "com.microsoft.playready";
 export const DEFAULT_LYRICS_SCRIPT = "en-Latn";
 
 const DEFAULT_WEB_UA =
@@ -39,8 +44,23 @@ export interface AmpApiConfig {
   apiBase?: string;
   webPlayerBase?: string;
   webPlaybackUrl?: string;
+  webPlaybackLicenseUrl?: string;
   allowedHosts?: string[];
   allowInsecureHttp?: boolean;
+}
+
+export interface WebPlaybackResult {
+  adamId: string;
+  m3u8: string;
+  hlsPlaylistUrl?: string;
+  keyServerUrl?: string;
+  keyCertUrl?: string;
+}
+
+export interface WebPlaybackLicenseResult {
+  license: Uint8Array;
+  licenseBase64: string;
+  renewAfter: number;
 }
 
 export interface ArtworkColors {
@@ -470,6 +490,7 @@ export class AmpApiClient {
   readonly apiBase: string;
   readonly webPlayerBase: string;
   readonly webPlaybackUrl: string;
+  readonly webPlaybackLicenseUrl: string;
   private readonly allowedHosts: string[];
   private readonly allowInsecureHttp: boolean;
   private readonly tokenTtlMs: number;
@@ -489,6 +510,7 @@ export class AmpApiClient {
     this.apiBase = (cfg.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
     this.webPlayerBase = (cfg.webPlayerBase || DEFAULT_WEB_PLAYER_BASE).replace(/\/+$/, "");
     this.webPlaybackUrl = cfg.webPlaybackUrl || DEFAULT_WEB_PLAYBACK_URL;
+    this.webPlaybackLicenseUrl = cfg.webPlaybackLicenseUrl || DEFAULT_WEB_PLAYBACK_LICENSE_URL;
     this.devTokenProvider = cfg.developerTokenProvider;
     this.onMediaUserTokenRejected = cfg.onMediaUserTokenRejected;
     this.allowInsecureHttp = cfg.allowInsecureHttp ?? false;
@@ -498,7 +520,7 @@ export class AmpApiClient {
       const clean = h.trim().toLowerCase();
       if (clean) hosts.add(clean);
     }
-    for (const raw of [this.apiBase, this.webPlaybackUrl]) {
+    for (const raw of [this.apiBase, this.webPlaybackUrl, this.webPlaybackLicenseUrl]) {
       try {
         hosts.add(new URL(raw).hostname.toLowerCase());
       } catch {
@@ -1313,5 +1335,200 @@ export class AmpApiClient {
       "ampapi.getUploadAsset",
       "Apple Music webPlayback returned no unencrypted upload asset",
     );
+  }
+
+  /**
+   * Resolves Apple Music webPlayback manifest metadata for a catalog song or music video.
+   * Prefers `hls-playlist-url` (music video master HLS) and falls back to `28:ctrp256`
+   * (legacy Widevine AAC-LC), matching wrapper-lite / native-lite `/webplayback` semantics.
+   */
+  async getWebPlayback(
+    mediaUserToken: string,
+    adamId: string,
+    signal?: AbortSignal,
+  ): Promise<WebPlaybackResult> {
+    const cleanId = adamId.trim();
+    if (!cleanId) {
+      throw new CoreError("unsupported", "ampapi.getWebPlayback", "adamId is required");
+    }
+    const doc = await this.requestJson<{
+      failureType?: string | number;
+      customerMessage?: string;
+      errors?: Array<{ detail?: string; title?: string }>;
+      songList?: Array<{
+        "hls-playlist-url"?: string;
+        "hls-key-server-url"?: string;
+        "hls-key-cert-url"?: string;
+        assets?: Array<{ flavor?: string; URL?: string }>;
+      }>;
+    }>({
+      method: "POST",
+      pathOrUrl: this.webPlaybackUrl,
+      mediaUserToken,
+      userTokenHeader: "X-Apple-Music-User-Token",
+      body: {
+        salableAdamId: cleanId,
+      },
+      priority: "playback",
+      signal,
+    });
+    if (doc.failureType !== undefined && doc.failureType !== null && String(doc.failureType).trim() !== "") {
+      throw new PlaybackApiError("webPlayback", String(doc.failureType).trim(), doc.customerMessage?.trim());
+    }
+    if (Array.isArray(doc.errors) && doc.errors.length > 0) {
+      const firstErr = doc.errors[0];
+      throw new CoreError(
+        "unavailable",
+        "ampapi.getWebPlayback",
+        String(firstErr?.detail || firstErr?.title || "Apple Music webPlayback returned API errors"),
+      );
+    }
+    const first = Array.isArray(doc.songList) && doc.songList.length > 0 ? doc.songList[0] : undefined;
+    if (!first) {
+      throw new CoreError("unavailable", "ampapi.getWebPlayback", "Apple Music webPlayback returned empty songList");
+    }
+    const hlsPlaylistUrl = typeof first["hls-playlist-url"] === "string" ? first["hls-playlist-url"].trim() : "";
+    const keyServerUrl = typeof first["hls-key-server-url"] === "string" ? first["hls-key-server-url"].trim() : "";
+    const keyCertUrl = typeof first["hls-key-cert-url"] === "string" ? first["hls-key-cert-url"].trim() : "";
+    let m3u8 = hlsPlaylistUrl;
+    if (!m3u8 && Array.isArray(first.assets)) {
+      for (const asset of first.assets) {
+        const flavor = typeof asset?.flavor === "string" ? asset.flavor.trim() : "";
+        const rawUrl = typeof asset?.URL === "string" ? asset.URL.trim() : "";
+        if (flavor === "28:ctrp256" && rawUrl) {
+          m3u8 = rawUrl;
+          break;
+        }
+      }
+      if (!m3u8) {
+        for (const asset of first.assets) {
+          const rawUrl = typeof asset?.URL === "string" ? asset.URL.trim() : "";
+          if (rawUrl && /\.m3u8?(?:$|[?#])/i.test(rawUrl)) {
+            m3u8 = rawUrl;
+            break;
+          }
+        }
+      }
+    }
+    if (!m3u8) {
+      throw new CoreError("unavailable", "ampapi.getWebPlayback", "Apple Music webPlayback returned no HLS playlist");
+    }
+    return {
+      adamId: cleanId,
+      m3u8,
+      ...(hlsPlaylistUrl ? { hlsPlaylistUrl } : {}),
+      ...(keyServerUrl ? { keyServerUrl } : {}),
+      ...(keyCertUrl ? { keyCertUrl } : {}),
+    };
+  }
+
+  /**
+   * Exchanges a Widevine, PlayReady, or FairPlay challenge against Apple's
+   * `acquireWebPlaybackLicense` endpoint.
+   */
+  async acquireWebPlaybackLicense(
+    mediaUserToken: string,
+    opts: {
+      adamId: string;
+      keySystem: string;
+      keyUri: string;
+      challenge: Uint8Array | string;
+      isLibrary?: boolean;
+      userInitiated?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<WebPlaybackLicenseResult> {
+    const cleanId = opts.adamId.trim();
+    const keySystem = opts.keySystem.trim();
+    const keyUri = opts.keyUri.trim();
+    const challengeB64 =
+      typeof opts.challenge === "string" ? opts.challenge.trim() : toB64(opts.challenge);
+    if (!cleanId || !keySystem || !keyUri || !challengeB64) {
+      throw new CoreError(
+        "unsupported",
+        "ampapi.acquireWebPlaybackLicense",
+        "acquireWebPlaybackLicense requires adamId, keySystem, keyUri, and challenge",
+      );
+    }
+    const doc = await this.requestJson<{
+      status?: number;
+      errorCode?: string | number;
+      license?: string;
+      "renew-after"?: number;
+      failureType?: string | number;
+      customerMessage?: string;
+      errors?: Array<{ detail?: string; title?: string }>;
+    }>({
+      method: "POST",
+      pathOrUrl: this.webPlaybackLicenseUrl,
+      mediaUserToken,
+      userTokenHeader: "X-Apple-Music-User-Token",
+      body: {
+        adamId: cleanId,
+        challenge: challengeB64,
+        isLibrary: opts.isLibrary ?? false,
+        "key-system": keySystem,
+        uri: keyUri,
+        "user-initiated": opts.userInitiated ?? true,
+      },
+      priority: "playback",
+      signal: opts.signal,
+    });
+
+    const msg = typeof doc.customerMessage === "string" ? doc.customerMessage.trim() : "";
+    if (doc.failureType !== undefined && doc.failureType !== null && String(doc.failureType).trim() !== "") {
+      throw new PlaybackApiError("acquireWebPlaybackLicense", String(doc.failureType).trim(), msg);
+    }
+    if (Array.isArray(doc.errors) && doc.errors.length > 0) {
+      const firstErr = doc.errors[0];
+      throw new CoreError(
+        "unavailable",
+        "ampapi.acquireWebPlaybackLicense",
+        String(firstErr?.detail || firstErr?.title || "Apple Music acquireWebPlaybackLicense returned API errors"),
+      );
+    }
+    const status = typeof doc.status === "number" && Number.isFinite(doc.status) ? doc.status : 0;
+    const rawErrCode =
+      doc.errorCode !== undefined && doc.errorCode !== null ? String(doc.errorCode).trim() : "";
+    const errCode = rawErrCode === "0" ? "" : rawErrCode;
+    const classifyRejection = (st: number, code: string): Error => {
+      if (st === 2002 || code === "2002") {
+        return new PlaybackApiError("acquireWebPlaybackLicense", "2002", msg);
+      }
+      if (st === 3076 || st === 3077 || code === "3076" || code === "3077") {
+        return new PlaybackApiError(
+          "acquireWebPlaybackLicense",
+          st === 3076 || st === 3077 ? String(st) : code,
+          msg,
+        );
+      }
+      return new CoreError(
+        "unavailable",
+        "ampapi.acquireWebPlaybackLicense",
+        `Apple Music acquireWebPlaybackLicense rejected ${keySystem} (status=${st}${code ? ` errorCode=${code}` : ""}${msg ? `: ${msg}` : ""})`,
+      );
+    };
+    if (status !== 0) {
+      throw classifyRejection(status, errCode);
+    }
+    const licB64 = typeof doc.license === "string" ? doc.license.trim() : "";
+    if (!licB64) {
+      if (errCode) throw classifyRejection(status, errCode);
+      throw new CoreError(
+        "unavailable",
+        "ampapi.acquireWebPlaybackLicense",
+        "Apple Music acquireWebPlaybackLicense returned no license",
+      );
+    }
+    const license = fromB64(licB64);
+    const renewAfter =
+      typeof doc["renew-after"] === "number" && Number.isFinite(doc["renew-after"]) && doc["renew-after"] > 0
+        ? Math.floor(doc["renew-after"])
+        : 0;
+    return {
+      license,
+      licenseBase64: licB64,
+      renewAfter,
+    };
   }
 }

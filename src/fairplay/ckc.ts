@@ -1,6 +1,7 @@
 // Pure-TS port of Kotone kck.py / Hiro ckc.py CKC container, slab, and extended key helpers.
 import { aesCbcDecrypt, aesEcbDecrypt, aesEcbEncrypt, sha1 } from "../crypto/index.js";
 import { u32be } from "../util/bytes.js";
+import { deriveVideoKey } from "./video-key.js";
 
 export const TAG_R1 = 0xea74c4645d5efee9n;
 export const TAG_ENCRYPTED_CK = 0x58b38165af0e3d5an;
@@ -322,6 +323,87 @@ export function unwrapCkcMessage(
   return { key: contentKey, iv: contentIv, r1: r1.slice(), slabs };
 }
 
+export function decryptExtendedBlobPayload(ext: ExtendedCkPayload, sessionKey: Uint8Array): Uint8Array {
+  if (sessionKey.length !== 16) {
+    throw new CkcError("session key must be 16 bytes", { length: sessionKey.length });
+  }
+  if (ext.wrappedKey.length !== 16) {
+    throw new CkcError("ExtendedCK wrapped key (CBC IV) must be 16 bytes", { length: ext.wrappedKey.length });
+  }
+  if (ext.extendedBlob.length === 0 || ext.extendedBlob.length % 16 !== 0) {
+    throw new CkcError("ExtendedCK extended blob must be 16-byte aligned", { length: ext.extendedBlob.length });
+  }
+  return aesCbcDecrypt(sessionKey, ext.wrappedKey, ext.extendedBlob);
+}
+
+/**
+ * Unwraps a FairPlay CKC carrying an ExtendedCK video key block (0x657f8b8da628ef83),
+ * decrypts its 448-byte payload with the SPC session key, and derives the 16-byte video AES key.
+ */
+export function unwrapCkcVideo(
+  ckc: CkcMessage,
+  r1: Uint8Array,
+  antiReplaySeed: Uint8Array,
+  sk: Uint8Array,
+): { key: CkcKey; extendedPayload: Uint8Array; metadata: CkcMetadata } {
+  if (sk.length !== 16) throw new CkcError("session key must be 16 bytes", { length: sk.length });
+  const { extendedCk, metadata, slabs } = unwrapCkcExtended(ckc, r1, antiReplaySeed);
+  const extendedPayload = decryptExtendedBlobPayload(extendedCk, sk);
+  const contentKey = deriveVideoKey(extendedPayload);
+  return {
+    key: {
+      key: contentKey,
+      iv: extendedCk.contentIv.slice(),
+      r1: r1.slice(),
+      slabs,
+    },
+    extendedPayload,
+    metadata,
+  };
+}
+
+/**
+ * Unwraps either a standard v1 EncryptedCK or an ExtendedCK video CKC into a 16-byte key + 16-byte IV.
+ */
+export function unwrapCkcAny(
+  rawCkc: Uint8Array | CkcMessage,
+  r1: Uint8Array,
+  antiReplaySeed: Uint8Array,
+  sk: Uint8Array,
+): CkcKey & { extended: boolean; extendedPayload?: Uint8Array } {
+  const msg = rawCkc instanceof Uint8Array ? parseCkcMessage(rawCkc) : rawCkc;
+  const slabs = decryptCkcSlabs(msg, r1, antiReplaySeed);
+  const byTag = new Map<string, Slab>();
+  for (const s of slabs) byTag.set(s.tag.toString(), s);
+  const encrypted = byTag.get(TAG_ENCRYPTED_CK.toString());
+  if (encrypted) {
+    if (encrypted.value.length !== 32) {
+      throw new CkcError("EncryptedCK must hold a 16-byte IV and a 16-byte parcel", {
+        length: encrypted.value.length,
+      });
+    }
+    const contentIv = encrypted.value.slice(0, 16);
+    const contentKey = aesEcbDecrypt(sk, encrypted.value.slice(16, 32));
+    return { key: contentKey, iv: contentIv, r1: r1.slice(), slabs, extended: false };
+  }
+  const meta = inspectCkcSlabs(slabs);
+  if (meta.extendedCk) {
+    const extendedPayload = decryptExtendedBlobPayload(meta.extendedCk, sk);
+    const contentKey = deriveVideoKey(extendedPayload);
+    return {
+      key: contentKey,
+      iv: meta.extendedCk.contentIv.slice(),
+      r1: r1.slice(),
+      slabs,
+      extended: true,
+      extendedPayload,
+    };
+  }
+  throw new CkcError("CKC has neither EncryptedCK nor ExtendedCK block", {
+    tags: slabs.map((s) => hexBig(s.tag)),
+  });
+}
+
 function toHexLower(u: Uint8Array): string {
   let s = "";
   for (const v of u) s += v.toString(16).padStart(2, "0");
@@ -336,6 +418,9 @@ export const ckc = {
   parseExtendedCk,
   ckcWrapKey,
   decryptCkcSlabs,
+  decryptExtendedBlobPayload,
   unwrapCkcExtended,
+  unwrapCkcVideo,
+  unwrapCkcAny,
   unwrapCkcMessage,
 };

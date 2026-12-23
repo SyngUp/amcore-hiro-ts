@@ -33,9 +33,22 @@ import {
   type SubscriptionStatus,
 } from "./account/session-status.js";
 import { listDeviceSlots, removeDeviceSlot, type DeviceSlotList } from "./account/slots.js";
-import { normalizeSong, type CatalogSong } from "./ampapi/client.js";
+import {
+  AmpApiClient,
+  DEFAULT_WEB_PLAYBACK_LICENSE_URL,
+  normalizeSong,
+  type CatalogSong,
+  type WebPlaybackLicenseResult,
+  type WebPlaybackResult,
+} from "./ampapi/client.js";
 import { storefrontCountryCode } from "./ampapi/url.js";
-import { extractClassicAssets, type ClassicAsset } from "./fairplay/classic.js";
+import { unwrapCkcAny } from "./fairplay/ckc.js";
+import {
+  deriveAssetKeys,
+  extractClassicAssets,
+  type ClassicAsset,
+  type TrackKeyMaterial,
+} from "./fairplay/classic.js";
 import { normalizeAndroidUserAgent } from "./fairplay/identity.js";
 import {
   SYNC_TYPE_LEASE,
@@ -92,6 +105,19 @@ export const PLAY_HOST = "https://play.itunes.apple.com";
 export const FPS_URL = `${PLAY_HOST}/WebObjects/MZPlay.woa/music/fps`;
 export const FPS_CERT_URL = "https://s.mzstatic.com/skdtool_2021_certbundle.bin";
 export const DISPATCH_URL = `${PLAY_HOST}/WebObjects/MZPlay.woa/wa/subPlaybackDispatch`;
+export const DEFAULT_MV_FPS_LICENSE_URL = DEFAULT_WEB_PLAYBACK_LICENSE_URL;
+
+export interface ClassicResolvedAsset {
+  asset: ClassicAsset;
+  keys: Record<string, TrackKeyMaterial>;
+}
+
+export interface ClassicDispatchResult {
+  adamId: string;
+  title: string;
+  cdnHeaders: Record<string, string>;
+  assets: ClassicResolvedAsset[];
+}
 
 export interface DispatchTrackMetadata {
   title?: string;
@@ -259,6 +285,7 @@ export class Client {
   private certUrlCached = "";
   private readonly radioCerts = new Map<string, Uint8Array>();
   private ampTokenFlight: Promise<AMPTokens> | null = null;
+  private webAmpClient: AmpApiClient | null = null;
 
   constructor(device: DeviceProfileFile, session: StoreSessionFile, opts: ClientOptions) {
     this.device = device;
@@ -1123,8 +1150,204 @@ export class Client {
     const sf = classifySessionFailure(resp.status, doc);
     if (sf) throw sessionExpiredError("client.fetchRadioKey", sf);
     const ckc = extractRadioLicenseCkc(doc, fmt);
-    const unwrapped = unwrapCKC(ckc, spc.materials.r1, spc.materials.antiReplaySeed, spc.materials.sk);
+    const unwrapped = unwrapCkcAny(ckc, spc.materials.r1, spc.materials.antiReplaySeed, spc.materials.sk);
     return createFairPlayKey(unwrapped.key, unwrapped.iv, keyUri, ckc);
+  }
+
+  // --- WebPlayback, Widevine/PlayReady License, MV FairPlay Key, and Classic Dispatch ---
+
+  private ensureWebAmpClient(): AmpApiClient {
+    if (!this.webAmpClient) {
+      this.webAmpClient = new AmpApiClient({
+        http: this.http,
+        onMediaUserTokenRejected: async (_rejected, sig) => {
+          const refreshed = await this.ampTokens(true, sig);
+          return refreshed.mediaUserToken;
+        },
+      });
+    }
+    return this.webAmpClient;
+  }
+
+  /**
+   * Resolves WebPlayback manifest metadata (`hls-playlist-url` for music videos or
+   * legacy `28:ctrp256` AAC-LC) with single automatic `mediaUserToken` refresh retry.
+   */
+  async webPlayback(adamId: string, signal?: AbortSignal): Promise<WebPlaybackResult> {
+    const cleanId = adamId.trim();
+    if (!cleanId) {
+      throw new CoreError("unsupported", "client.webPlayback", "adamId is required");
+    }
+    const amp = this.ensureWebAmpClient();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const mut = await this.mediaUserToken(attempt > 0, signal);
+      try {
+        return await amp.getWebPlayback(mut, cleanId, signal);
+      } catch (err) {
+        if (attempt === 0 && err instanceof CoreError && err.code === "sessionExpired") {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new CoreError("sessionExpired", "client.webPlayback", "webPlayback mediaUserToken retries exhausted");
+  }
+
+  /**
+   * Exchanges a Widevine, PlayReady, or FairPlay challenge against Apple's
+   * `acquireWebPlaybackLicense` endpoint using this account's `mediaUserToken`.
+   */
+  async acquireWebPlaybackLicense(opts: {
+    adamId: string;
+    keySystem: string;
+    keyUri: string;
+    challenge: Uint8Array | string;
+    isLibrary?: boolean;
+    userInitiated?: boolean;
+    signal?: AbortSignal;
+  }): Promise<WebPlaybackLicenseResult> {
+    const amp = this.ensureWebAmpClient();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const mut = await this.mediaUserToken(attempt > 0, opts.signal);
+      try {
+        return await amp.acquireWebPlaybackLicense(mut, opts);
+      } catch (err) {
+        if (attempt === 0 && err instanceof CoreError && err.code === "sessionExpired") {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new CoreError(
+      "sessionExpired",
+      "client.acquireWebPlaybackLicense",
+      "acquireWebPlaybackLicense mediaUserToken retries exhausted",
+    );
+  }
+
+  /**
+   * Acquires and unwraps a FairPlay content key for an Enhanced HLS music video track
+   * (supporting both ExtendedCK video payloads and standard EncryptedCK audio tracks).
+   */
+  async acquireFairPlayMusicVideoKey(
+    adamId: string,
+    keyUri: string,
+    opts?: {
+      keyServerUrl?: string;
+      keyCertUrl?: string;
+      certDer?: Uint8Array;
+      signal?: AbortSignal;
+    },
+  ): Promise<FairPlayKey> {
+    const cleanId = adamId.trim();
+    const cleanUri = keyUri.trim();
+    if (!cleanId || !cleanUri) {
+      throw new CoreError("unsupported", "client.acquireFairPlayMusicVideoKey", "adamId and keyUri are required");
+    }
+    const keyServerUrl = opts?.keyServerUrl?.trim() || DEFAULT_MV_FPS_LICENSE_URL;
+    if (!isAllowedRadioKeyServer(keyServerUrl)) {
+      throw new CoreError(
+        "unsupported",
+        "client.acquireFairPlayMusicVideoKey",
+        `unsupported FairPlay key server "${keyServerUrl}"`,
+      );
+    }
+    const keyCertUrl = opts?.keyCertUrl?.trim() || "";
+    if (keyCertUrl && !isAllowedRadioCertUrl(keyCertUrl)) {
+      throw new CoreError(
+        "unsupported",
+        "client.acquireFairPlayMusicVideoKey",
+        `unsupported FairPlay certificate URL "${keyCertUrl}"`,
+      );
+    }
+
+    let certDer = opts?.certDer && opts.certDer.byteLength > 0 ? opts.certDer : undefined;
+    if (!certDer && keyCertUrl) {
+      try {
+        certDer = await this.radioCertificate(keyCertUrl, opts?.signal);
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+        // Fall back to default FPS certificate bundle.
+      }
+    }
+    if (!certDer) {
+      certDer = await this.fpsCertificate(undefined, { signal: opts?.signal });
+    }
+    return this.fetchRadioKey(cleanUri, certDer, {
+      keyServerUrl,
+      stationId: cleanId,
+      signal: opts?.signal,
+    });
+  }
+
+  /**
+   * Dispatches `adamId` for Classic non-fragmented assets (`.m4p` / `.m4v`), auto-bootstraps
+   * the account's `subKeyBag` seed if needed, and derives plaintext AES-128 keys/IVs for each track.
+   */
+  async classicDispatch(
+    adamId: string,
+    opts?: {
+      media?: "audio" | "video" | "all";
+      includeSubtitles?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<ClassicDispatchResult> {
+    const cleanId = adamId.trim();
+    if (!cleanId) {
+      throw new CoreError("unsupported", "client.classicDispatch", "adamId is required");
+    }
+    const media = opts?.media ?? "all";
+    const includeSubtitles = opts?.includeSubtitles ?? true;
+    const needsSeed =
+      !this.classicSeedContext.hasAccountMaterial && !this.classicSeedContext.fallbackSeed;
+    let res = await this.dispatch(cleanId, { bootstrap: needsSeed, signal: opts?.signal });
+    let rawAssets = res.classicAssets ?? [];
+    if (rawAssets.length === 0) {
+      throw new CoreError("unavailable", "client.classicDispatch", `no Classic assets returned for ${cleanId}`);
+    }
+    if (!needsSeed && !this.classicSeedContext.hasAccountMaterial && !this.classicSeedContext.fallbackSeed) {
+      res = await this.dispatch(cleanId, { bootstrap: true, signal: opts?.signal });
+      rawAssets = res.classicAssets ?? rawAssets;
+    }
+    const filtered = rawAssets.filter((asset) => {
+      if (media === "video") return asset.isVideo;
+      if (media === "audio") return !asset.isVideo;
+      return true;
+    });
+    if (filtered.length === 0) {
+      throw new CoreError(
+        "unavailable",
+        "client.classicDispatch",
+        `no Classic ${media} assets returned for ${cleanId}`,
+      );
+    }
+    const resolved: ClassicResolvedAsset[] = [];
+    let lastErr: unknown;
+    for (const asset of filtered) {
+      if (!asset.url || !asset.sinfs || asset.sinfs.length === 0) continue;
+      try {
+        const keys = deriveAssetKeys(asset.sinfs, {
+          isVideo: asset.isVideo,
+          includeSubtitles,
+          seedContext: this.classicSeedContext,
+        });
+        if (Object.keys(keys).length > 0) {
+          resolved.push({ asset, keys });
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (resolved.length === 0) {
+      if (lastErr instanceof Error) throw lastErr;
+      throw new CoreError("unavailable", "client.classicDispatch", `failed to derive Classic keys for ${cleanId}`);
+    }
+    return {
+      adamId: cleanId,
+      title: res.metadata.title || "",
+      cdnHeaders: { "User-Agent": this.userAgent },
+      assets: resolved,
+    };
   }
 
   // --- Remote Device Slot Management (3058 recovery) ---

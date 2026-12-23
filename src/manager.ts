@@ -7,7 +7,12 @@ import { provisionAndLogin, type LoginOptions } from "./account/login.js";
 import type { SubscriptionStatus } from "./account/session-status.js";
 import type { DeviceSlotList } from "./account/slots.js";
 import type { CatalogSong } from "./ampapi/client.js";
-import { Client, type DispatchResult } from "./client.js";
+import {
+  Client,
+  type ClassicDispatchResult,
+  type DispatchResult,
+} from "./client.js";
+import type { WebPlaybackLicenseResult, WebPlaybackResult } from "./ampapi/client.js";
 import { sha256 } from "./crypto/sha256.js";
 import type { SpcTllvOptions } from "./fairplay/primitives.js";
 import { KeyStore, type FairPlayKey } from "./keystore.js";
@@ -310,6 +315,62 @@ export class Manager {
 
   mediaUserToken(opts?: { selector?: string; forceRefresh?: boolean; signal?: AbortSignal }): Promise<string> {
     return this.client(opts?.selector).mediaUserToken(opts?.forceRefresh, opts?.signal);
+  }
+
+  webPlayback(
+    adamId: string,
+    opts?: { selector?: string; signal?: AbortSignal },
+  ): Promise<WebPlaybackResult> {
+    return this.client(opts?.selector).webPlayback(adamId, opts?.signal);
+  }
+
+  acquireWebPlaybackLicense(opts: {
+    selector?: string;
+    adamId: string;
+    keySystem: string;
+    keyUri: string;
+    challenge: Uint8Array | string;
+    isLibrary?: boolean;
+    userInitiated?: boolean;
+    signal?: AbortSignal;
+  }): Promise<WebPlaybackLicenseResult> {
+    return this.client(opts.selector).acquireWebPlaybackLicense(opts);
+  }
+
+  acquireFairPlayMusicVideoKey(
+    adamId: string,
+    keyUri: string,
+    opts?: {
+      selector?: string;
+      keyServerUrl?: string;
+      keyCertUrl?: string;
+      certDer?: Uint8Array;
+      forceRefresh?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<FairPlayKey> {
+    const acc = this.resolveAccount(opts?.selector);
+    const cacheKey = opts?.keyServerUrl?.trim()
+      ? `mv:${opts.keyServerUrl.trim()}|${keyUri.trim()}`
+      : `mv:${keyUri.trim()}`;
+    return this.keys.getOrFetch(
+      acc.record.id,
+      cacheKey,
+      () => acc.client.acquireFairPlayMusicVideoKey(adamId, keyUri, opts),
+      opts?.forceRefresh,
+    );
+  }
+
+  classicDispatch(
+    adamId: string,
+    opts?: {
+      selector?: string;
+      media?: "audio" | "video" | "all";
+      includeSubtitles?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<ClassicDispatchResult> {
+    return this.client(opts?.selector).classicDispatch(adamId, opts);
   }
 
   checkSubscriptionStatus(
