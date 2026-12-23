@@ -14,16 +14,17 @@ import type { DeviceProfileFile, StoreSessionFile } from "../../src/store/types.
 import { concat, putU16be, putU32be, toB64, utf8 } from "../../src/util/bytes.js";
 
 function buildSyntheticClassicMp4(opts: {
-  codecTag: "drms" | "drmi";
+  codecTag: "drms" | "drmi" | "c608";
   frmaCodec: string;
-  handler: "soun" | "vide";
+  handler: "soun" | "vide" | "clcp";
   samples: Uint8Array[];
   key: Uint8Array;
   iv: Uint8Array;
+  stz2FieldSize?: 4 | 8 | 16;
 }): Uint8Array {
   const encryptedSamples = opts.samples.map((s) => {
     const out = s.slice();
-    if (opts.handler === "soun") {
+    if (opts.handler === "soun" || opts.handler === "clcp") {
       const nblk = Math.floor(out.byteLength / 16) * 16;
       if (nblk > 0) out.set(aesCbcEncrypt(opts.key, opts.iv, out.subarray(0, nblk)), 0);
     } else {
@@ -53,7 +54,7 @@ function buildSyntheticClassicMp4(opts: {
   const ftyp = writeBox("ftyp", concat(utf8("M4A "), new Uint8Array(4), utf8("M4A "), utf8("mp42")));
   const mdatPayload = concat(...encryptedSamples);
   const sinf = writeBox("sinf", writeBox("frma", utf8(opts.frmaCodec)));
-  const entryHead = new Uint8Array(opts.handler === "vide" ? 78 : 28);
+  const entryHead = new Uint8Array(opts.handler === "vide" ? 78 : opts.handler === "soun" ? 28 : 8);
   putU16be(entryHead, 6, 1);
   if (opts.handler === "soun") {
     putU16be(entryHead, 16, 2);
@@ -76,9 +77,37 @@ function buildSyntheticClassicMp4(opts: {
   putU32be(stscBody, 12, opts.samples.length);
   putU32be(stscBody, 16, 1);
 
-  const stszBody = new Uint8Array(12 + opts.samples.length * 4);
-  putU32be(stszBody, 8, opts.samples.length);
-  opts.samples.forEach((s, i) => putU32be(stszBody, 12 + i * 4, s.byteLength));
+  let sizeBox: Uint8Array;
+  if (opts.stz2FieldSize === undefined) {
+    const stszBody = new Uint8Array(12 + opts.samples.length * 4);
+    putU32be(stszBody, 8, opts.samples.length);
+    opts.samples.forEach((s, i) => putU32be(stszBody, 12 + i * 4, s.byteLength));
+    sizeBox = writeBox("stsz", stszBody);
+  } else if (opts.stz2FieldSize === 16) {
+    const stz2Body = new Uint8Array(12 + opts.samples.length * 2);
+    stz2Body[7] = 16;
+    putU32be(stz2Body, 8, opts.samples.length);
+    opts.samples.forEach((s, i) => putU16be(stz2Body, 12 + i * 2, s.byteLength));
+    sizeBox = writeBox("stz2", stz2Body);
+  } else if (opts.stz2FieldSize === 8) {
+    const stz2Body = new Uint8Array(12 + opts.samples.length);
+    stz2Body[7] = 8;
+    putU32be(stz2Body, 8, opts.samples.length);
+    opts.samples.forEach((s, i) => {
+      stz2Body[12 + i] = s.byteLength;
+    });
+    sizeBox = writeBox("stz2", stz2Body);
+  } else {
+    const stz2Body = new Uint8Array(12 + Math.ceil(opts.samples.length / 2));
+    stz2Body[7] = 4;
+    putU32be(stz2Body, 8, opts.samples.length);
+    for (let i = 0; i < opts.samples.length; i += 2) {
+      const hi = opts.samples[i]!.byteLength & 0x0f;
+      const lo = i + 1 < opts.samples.length ? opts.samples[i + 1]!.byteLength & 0x0f : 0;
+      stz2Body[12 + (i >>> 1)] = (hi << 4) | lo;
+    }
+    sizeBox = writeBox("stz2", stz2Body);
+  }
 
   const makeMoov = (mdatDataOffset: number): Uint8Array => {
     const stcoBody = new Uint8Array(12);
@@ -90,7 +119,7 @@ function buildSyntheticClassicMp4(opts: {
         stsd,
         writeBox("stts", sttsBody),
         writeBox("stsc", stscBody),
-        writeBox("stsz", stszBody),
+        sizeBox,
         writeBox("stco", stcoBody),
       ),
     );
@@ -180,6 +209,190 @@ describe("Stage 3: Classic sinf/frma preservation, streaming decrypt, and fMP4 s
     const streamed = concat(...fullChunks);
     const direct = decryptClassicMp4(classic, { audio: { key, iv } }).data;
     expect(streamed).toEqual(direct);
+  });
+
+  it("decrypts Classic MP4 with compact stz2 sample tables (4/8/16-bit) across direct and streaming paths", async () => {
+    const key = new Uint8Array(16).fill(0x2a);
+    const iv = new Uint8Array(16).fill(0x7c);
+    const cases: Array<{ fieldSize: 4 | 8 | 16; samples: Uint8Array[] }> = [
+      {
+        fieldSize: 16,
+        samples: [
+          new Uint8Array(320).map((_, i) => i & 0xff),
+          new Uint8Array(291).map((_, i) => (i + 71) & 0xff),
+        ],
+      },
+      {
+        fieldSize: 8,
+        samples: [
+          new Uint8Array(64).map((_, i) => (i + 11) & 0xff),
+          new Uint8Array(9).map((_, i) => i + 1),
+          new Uint8Array(35).map((_, i) => (i + 55) & 0xff),
+        ],
+      },
+      {
+        fieldSize: 4,
+        samples: [
+          new Uint8Array(15).map((_, i) => i + 1),
+          new Uint8Array(6).map((_, i) => i + 20),
+          new Uint8Array(9).map((_, i) => i + 40),
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      const classic = buildSyntheticClassicMp4({
+        codecTag: "drms",
+        frmaCodec: "mp4a",
+        handler: "soun",
+        samples: tc.samples,
+        key,
+        iv,
+        stz2FieldSize: tc.fieldSize,
+      });
+
+      const direct = decryptClassicMp4(classic, { audio: { key, iv } });
+      expect(direct.stats.boxes_patched["mp4a"]).toBe(1);
+      expect(direct.stats.boxes_patched["free"]).toBe(1);
+
+      const reader = await openClassicMp4Stream(new MemoryRangeSource(classic), { audio: { key, iv } });
+      expect(reader.tracks).toHaveLength(1);
+      expect(reader.tracks[0]!.samples).toHaveLength(tc.samples.length);
+      for (let i = 0; i < tc.samples.length; i++) {
+        expect(await reader.readDecryptedSample("soun", i)).toEqual(tc.samples[i]);
+      }
+
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of reader.streamDecryptedMp4(64)) chunks.push(chunk);
+      expect(concat(...chunks)).toEqual(direct.data);
+    }
+
+    // Invalid field_size and truncated stz2 must fail cleanly in both paths.
+    const base = buildSyntheticClassicMp4({
+      codecTag: "drms",
+      frmaCodec: "mp4a",
+      handler: "soun",
+      samples: [new Uint8Array(32).fill(0x55)],
+      key,
+      iv,
+      stz2FieldSize: 16,
+    });
+    const stz2Tag = utf8("stz2");
+    let stz2Pos = -1;
+    for (let i = 0; i + 4 <= base.length; i++) {
+      if (base[i] === stz2Tag[0] && base[i + 1] === stz2Tag[1] && base[i + 2] === stz2Tag[2] && base[i + 3] === stz2Tag[3]) {
+        stz2Pos = i;
+        break;
+      }
+    }
+    expect(stz2Pos).toBeGreaterThan(0);
+
+    const badField = base.slice();
+    badField[stz2Pos + 4 + 7] = 12;
+    expect(() => decryptClassicMp4(badField, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(badField), { audio: { key, iv } })).rejects.toThrow();
+
+    const truncated = base.slice();
+    putU32be(truncated, stz2Pos + 4 + 8, 999);
+    expect(() => decryptClassicMp4(truncated, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(truncated), { audio: { key, iv } })).rejects.toThrow();
+
+    // Missing stz2/stsz, under/over-mapped stsc, invalid descIndex, and crafted huge stsc/stco counts must fail cleanly.
+    const twoSample = buildSyntheticClassicMp4({
+      codecTag: "drms",
+      frmaCodec: "mp4a",
+      handler: "soun",
+      samples: [new Uint8Array(32).fill(0x11), new Uint8Array(32).fill(0x22)],
+      key,
+      iv,
+      stz2FieldSize: 16,
+    });
+    const findTag = (buf: Uint8Array, tag: string): number => {
+      const t = utf8(tag);
+      for (let i = 0; i + 4 <= buf.length; i++) {
+        if (buf[i] === t[0] && buf[i + 1] === t[1] && buf[i + 2] === t[2] && buf[i + 3] === t[3]) return i;
+      }
+      return -1;
+    };
+
+    const missingSize = twoSample.slice();
+    const pSize = findTag(missingSize, "stz2");
+    missingSize.set(utf8("free"), pSize);
+    expect(() => decryptClassicMp4(missingSize, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(missingSize), { audio: { key, iv } })).rejects.toThrow();
+
+    const overMapped = twoSample.slice();
+    putU32be(overMapped, findTag(overMapped, "stz2") + 4 + 8, 1);
+    expect(() => decryptClassicMp4(overMapped, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(overMapped), { audio: { key, iv } })).rejects.toThrow();
+
+    const underMapped = twoSample.slice();
+    putU32be(underMapped, findTag(underMapped, "stsc") + 4 + 12, 1);
+    expect(() => decryptClassicMp4(underMapped, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(underMapped), { audio: { key, iv } })).rejects.toThrow();
+
+    const badDesc = twoSample.slice();
+    putU32be(badDesc, findTag(badDesc, "stsc") + 4 + 16, 9);
+    expect(() => decryptClassicMp4(badDesc, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(badDesc), { audio: { key, iv } })).rejects.toThrow();
+
+    const hugeStsc = twoSample.slice();
+    putU32be(hugeStsc, findTag(hugeStsc, "stsc") + 4 + 4, 250_000);
+    expect(() => decryptClassicMp4(hugeStsc, { audio: { key, iv } })).toThrow();
+    await expect(openClassicMp4Stream(new MemoryRangeSource(hugeStsc), { audio: { key, iv } })).rejects.toThrow();
+
+    // Pure plaintext stz2 audio track must NOT be decrypted/corrupted even if an audio key is supplied.
+    const plaintext = decryptClassicMp4(twoSample, { audio: { key, iv } }).data;
+    expect(() => decryptClassicMp4(plaintext, { audio: { key, iv } })).toThrow(/no matching encrypted tracks/);
+
+    // Subtitle c608 + sinf + stz2 must be recognized as encrypted in both direct and streaming paths.
+    const subPlain = new Uint8Array(32).map((_, i) => (i + 7) & 0xff);
+    const subBuf = buildSyntheticClassicMp4({
+      codecTag: "c608",
+      frmaCodec: "c608",
+      handler: "clcp",
+      samples: [subPlain],
+      key,
+      iv,
+      stz2FieldSize: 16,
+    });
+    const subDirect = decryptClassicMp4(subBuf, { subtitle: { key, iv } });
+    const subReader = await openClassicMp4Stream(new MemoryRangeSource(subBuf), { subtitle: { key, iv } });
+    expect(await subReader.readDecryptedSample("clcp", 0)).toEqual(subPlain);
+    const subStreamChunks: Uint8Array[] = [];
+    for await (const c of subReader.streamDecryptedMp4(64)) subStreamChunks.push(c);
+    expect(concat(...subStreamChunks)).toEqual(subDirect.data);
+
+    // Valid unencrypted fixed-size stsz track with >10M samples (e.g. 210s 48kHz PCM) must not fail openClassicMp4Stream.
+    const pcmStsd = writeBox("stsd", concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), writeBox("sowt", new Uint8Array(28))));
+    const pcmStsz = new Uint8Array(12);
+    putU32be(pcmStsz, 4, 2);
+    putU32be(pcmStsz, 8, 10_080_000);
+    const pcmStsc = new Uint8Array(20);
+    putU32be(pcmStsc, 4, 1);
+    putU32be(pcmStsc, 8, 1);
+    putU32be(pcmStsc, 12, 10_080_000);
+    putU32be(pcmStsc, 16, 1);
+    const pcmStco = new Uint8Array(12);
+    putU32be(pcmStco, 4, 1);
+    putU32be(pcmStco, 8, 0);
+    const pcmHdlr = new Uint8Array(25);
+    pcmHdlr.set(utf8("soun"), 8);
+    const pcmMdhd = new Uint8Array(24);
+    putU32be(pcmMdhd, 12, 48000);
+    putU32be(pcmMdhd, 16, 10_080_000);
+    const pcmTkhd = new Uint8Array(84);
+    putU32be(pcmTkhd, 12, 1);
+    const pcmStbl = writeBox(
+      "stbl",
+      concat(pcmStsd, writeBox("stts", new Uint8Array(8)), writeBox("stsc", pcmStsc), writeBox("stsz", pcmStsz), writeBox("stco", pcmStco)),
+    );
+    const pcmMoov = writeBox(
+      "moov",
+      writeBox("trak", concat(writeBox("tkhd", pcmTkhd), writeBox("mdia", concat(writeBox("mdhd", pcmMdhd), writeBox("hdlr", pcmHdlr), writeBox("minf", pcmStbl))))),
+    );
+    const pcmMov = concat(writeBox("ftyp", concat(utf8("qt  "), new Uint8Array(4), utf8("qt  "))), pcmMoov);
+    await expect(openClassicMp4Stream(new MemoryRangeSource(pcmMov), {})).resolves.toBeDefined();
   });
 });
 

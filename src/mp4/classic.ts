@@ -77,11 +77,11 @@ function classicTrackStbl(
   return { handler, stbl };
 }
 
-interface ClassicSampleEntry extends RawBox {
+export interface ClassicSampleEntry extends RawBox {
   encrypted: boolean;
 }
 
-interface ClassicTrackSample {
+export interface ClassicTrackSample {
   offset: number;
   size: number;
   descIndex: number;
@@ -98,7 +98,7 @@ interface ClassicTrackInfo {
 
 const ENCRYPTED_SAMPLE_ENTRY_TAGS = new Set(["drms", "drmi", "p608", "enca", "encv", "encs"]);
 
-function classicStsdEntries(
+export function classicStsdEntries(
   data: Uint8Array,
   handler: string,
   stbl: RawBox,
@@ -117,6 +117,199 @@ function classicStsdEntries(
   return entries;
 }
 
+const MAX_CLASSIC_EXPANDED_SAMPLES = 10_000_000;
+
+export interface ClassicSampleSizeTable {
+  readonly count: number;
+  sizeAt(index: number): number;
+}
+
+/**
+ * Validate an ISO BMFF `stsz` or compact `stz2` box inside `stbl` lazily without
+ * allocating a separate sizes array (ISO/IEC 14496-12 §8.7.3.2 & §8.7.3.3).
+ */
+export function parseClassicSampleSizeTable(
+  data: Uint8Array,
+  stblPayload: number,
+  stblEnd: number,
+): { table: ClassicSampleSizeTable | null; consistent: boolean } {
+  const stsz = findRawBox(data, stblPayload, stblEnd, "stsz");
+  if (stsz) {
+    if (stsz.payload + 12 > stsz.end) return { table: null, consistent: false };
+    const sampleSize = u32be(data, stsz.payload + 4);
+    const sampleCount = u32be(data, stsz.payload + 8);
+    if (sampleSize !== 0) {
+      return {
+        table: { count: sampleCount, sizeAt: () => sampleSize },
+        consistent: true,
+      };
+    }
+    const tableStart = stsz.payload + 12;
+    const available = Math.max(0, Math.floor((stsz.end - tableStart) / 4));
+    if (sampleCount > available) return { table: null, consistent: false };
+    return {
+      table: { count: sampleCount, sizeAt: (i) => u32be(data, tableStart + 4 * i) },
+      consistent: true,
+    };
+  }
+
+  const stz2 = findRawBox(data, stblPayload, stblEnd, "stz2");
+  if (!stz2) return { table: null, consistent: true };
+  if (stz2.payload + 12 > stz2.end) return { table: null, consistent: false };
+  const fieldSize = data[stz2.payload + 7]!;
+  const sampleCount = u32be(data, stz2.payload + 8);
+  const tableStart = stz2.payload + 12;
+  const avail = stz2.end - tableStart;
+  if (fieldSize === 16) {
+    if (sampleCount * 2 > avail) return { table: null, consistent: false };
+    return {
+      table: { count: sampleCount, sizeAt: (i) => u16be(data, tableStart + i * 2) },
+      consistent: true,
+    };
+  }
+  if (fieldSize === 8) {
+    if (sampleCount > avail) return { table: null, consistent: false };
+    return {
+      table: { count: sampleCount, sizeAt: (i) => data[tableStart + i]! },
+      consistent: true,
+    };
+  }
+  if (fieldSize === 4) {
+    if (Math.ceil(sampleCount / 2) > avail) return { table: null, consistent: false };
+    return {
+      table: {
+        count: sampleCount,
+        sizeAt: (i) => {
+          const b = data[tableStart + (i >>> 1)]!;
+          return (i & 1) === 0 ? (b >>> 4) : (b & 0x0f);
+        },
+      },
+      consistent: true,
+    };
+  }
+  return { table: null, consistent: false };
+}
+
+export interface ClassicSampleTableResult {
+  sampleCount: number;
+  samples: ClassicTrackSample[];
+  consistent: boolean;
+  missingBoxes?: boolean;
+  skippedLargePlaintext?: boolean;
+}
+
+/**
+ * Validate and expand one track's `stbl` sample table (`stsz`/`stz2` + `stsc` + `stco`/`co64`)
+ * with strict bounds checks (preventing out-of-bounds reads/OOM) and exact raw mapping validation.
+ */
+export function parseClassicSampleTable(
+  data: Uint8Array,
+  stbl: RawBox,
+  entryCount: number,
+  requireExpand: boolean,
+): ClassicSampleTableResult {
+  const sizeRes = parseClassicSampleSizeTable(data, stbl.payload, stbl.end);
+  if (!sizeRes.consistent) {
+    return { sampleCount: 0, samples: [], consistent: false };
+  }
+  const stsc = findRawBox(data, stbl.payload, stbl.end, "stsc");
+  const stco = findRawBox(data, stbl.payload, stbl.end, "stco");
+  const co64 = findRawBox(data, stbl.payload, stbl.end, "co64");
+  if (!sizeRes.table || !stsc || (!stco && !co64)) {
+    return { sampleCount: 0, samples: [], consistent: false, missingBoxes: true };
+  }
+
+  const sizeTable = sizeRes.table;
+  const sampleCount = sizeTable.count;
+
+  // Validate chunk offset box bounds before reading.
+  let chunkCount = 0;
+  let chunkOffsetAt: (idx: number) => number;
+  if (stco) {
+    if (stco.payload + 8 > stco.end) return { sampleCount: 0, samples: [], consistent: false };
+    chunkCount = u32be(data, stco.payload + 4);
+    if (chunkCount * 4 > stco.end - (stco.payload + 8)) {
+      return { sampleCount: 0, samples: [], consistent: false };
+    }
+    const base = stco.payload + 8;
+    chunkOffsetAt = (idx) => u32be(data, base + 4 * idx);
+  } else {
+    const c64 = co64!;
+    if (c64.payload + 8 > c64.end) return { sampleCount: 0, samples: [], consistent: false };
+    chunkCount = u32be(data, c64.payload + 4);
+    if (chunkCount * 8 > c64.end - (c64.payload + 8)) {
+      return { sampleCount: 0, samples: [], consistent: false };
+    }
+    const base = c64.payload + 8;
+    chunkOffsetAt = (idx) => Number(u64be(data, base + 8 * idx));
+  }
+
+  // Validate stsc box bounds before reading.
+  if (stsc.payload + 8 > stsc.end) return { sampleCount: 0, samples: [], consistent: false };
+  const stscCount = u32be(data, stsc.payload + 4);
+  if (stscCount * 12 > stsc.end - (stsc.payload + 8)) {
+    return { sampleCount: 0, samples: [], consistent: false };
+  }
+  if (stscCount === 0) {
+    return { sampleCount, samples: [], consistent: sampleCount === 0 };
+  }
+
+  const stscBase = stsc.payload + 8;
+  const stscFirstChunk = (i: number) => u32be(data, stscBase + 12 * i);
+  const stscSpc = (i: number) => u32be(data, stscBase + 12 * i + 4);
+  const stscDesc = (i: number) => u32be(data, stscBase + 12 * i + 8);
+
+  // Pre-validate exact raw stsc+chunk mapping total and sample_description_index bounds
+  // before allocating any per-sample objects.
+  let rawMapped = 0;
+  let entIdx = 0;
+  for (let chunkIdx = 0; chunkIdx < chunkCount; chunkIdx++) {
+    const chunkNum = chunkIdx + 1;
+    while (entIdx + 1 < stscCount && chunkNum >= stscFirstChunk(entIdx + 1)) entIdx++;
+    const spc = stscSpc(entIdx);
+    if (spc > 0 && entryCount > 0) {
+      const desc = stscDesc(entIdx);
+      if (desc < 1 || desc > entryCount) {
+        return { sampleCount, samples: [], consistent: false };
+      }
+    }
+    rawMapped += spc;
+    if (!Number.isSafeInteger(rawMapped)) {
+      return { sampleCount, samples: [], consistent: false };
+    }
+  }
+  if (rawMapped !== sampleCount) {
+    return { sampleCount, samples: [], consistent: false };
+  }
+  if (sampleCount === 0) {
+    return { sampleCount: 0, samples: [], consistent: true };
+  }
+  if (sampleCount > MAX_CLASSIC_EXPANDED_SAMPLES) {
+    if (requireExpand) {
+      return { sampleCount, samples: [], consistent: false };
+    }
+    return { sampleCount, samples: [], consistent: true, skippedLargePlaintext: true };
+  }
+
+  const samples: ClassicTrackSample[] = new Array<ClassicTrackSample>(sampleCount);
+  let sampleIdx = 0;
+  entIdx = 0;
+  for (let chunkIdx = 0; chunkIdx < chunkCount; chunkIdx++) {
+    const chunkNum = chunkIdx + 1;
+    while (entIdx + 1 < stscCount && chunkNum >= stscFirstChunk(entIdx + 1)) entIdx++;
+    const spc = stscSpc(entIdx);
+    const descIndex = stscDesc(entIdx) || 1;
+    let off = chunkOffsetAt(chunkIdx);
+    for (let i = 0; i < spc; i++) {
+      const sz = sizeTable.sizeAt(sampleIdx);
+      samples[sampleIdx] = { offset: off, size: sz, descIndex };
+      off += sz;
+      sampleIdx++;
+    }
+  }
+  return { sampleCount, samples, consistent: sampleIdx === sampleCount };
+}
+
 function readClassicTracks(data: Uint8Array): ClassicTrackInfo[] {
   const moov = findRawBox(data, 0, data.length, "moov");
   if (!moov) throw mediaError("no moov box in classic media container");
@@ -127,68 +320,16 @@ function readClassicTracks(data: Uint8Array): ClassicTrackInfo[] {
     if (!info) continue;
     const { handler, stbl } = info;
     const entries = classicStsdEntries(data, handler, stbl);
-    const stsz = findRawBox(data, stbl.payload, stbl.end, "stsz");
-    const stsc = findRawBox(data, stbl.payload, stbl.end, "stsc");
-    const stco = findRawBox(data, stbl.payload, stbl.end, "stco");
-    const co64 = findRawBox(data, stbl.payload, stbl.end, "co64");
-    if (!stsz || !stsc || (!stco && !co64)) {
-      tracks.push({ handler, stbl, entries, sampleCount: 0, samples: [], sampleTableConsistent: false });
-      continue;
-    }
-    const sampleSize = u32be(data, stsz.payload + 4);
-    const sampleCount = u32be(data, stsz.payload + 8);
-    const sizes: number[] = [];
-    if (sampleSize !== 0) {
-      for (let i = 0; i < sampleCount; i++) sizes.push(sampleSize);
-    } else {
-      const available = Math.max(0, Math.floor((stsz.end - (stsz.payload + 12)) / 4));
-      for (let i = 0; i < sampleCount; i++) {
-        sizes.push(i < available ? u32be(data, stsz.payload + 12 + 4 * i) : 0);
-      }
-    }
-    let chunks: number[];
-    if (stco) {
-      const chunkCount = u32be(data, stco.payload + 4);
-      chunks = [];
-      for (let i = 0; i < chunkCount; i++) chunks.push(u32be(data, stco.payload + 8 + 4 * i));
-    } else {
-      const chunkCount = u32be(data, co64!.payload + 4);
-      chunks = [];
-      for (let i = 0; i < chunkCount; i++) chunks.push(Number(u64be(data, co64!.payload + 8 + 8 * i)));
-    }
-    const stscCount = u32be(data, stsc.payload + 4);
-    const samples: ClassicTrackSample[] = [];
-    let consistent = true;
-    if (stscCount <= 0) {
-      consistent = sampleCount === 0;
-    } else {
-      const stscEntries: Array<[number, number, number]> = [];
-      for (let i = 0; i < stscCount; i++) {
-        const off = stsc.payload + 8 + 12 * i;
-        stscEntries.push([u32be(data, off), u32be(data, off + 4), u32be(data, off + 8)]);
-      }
-      let sampleIdx = 0;
-      let entIdx = 0;
-      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
-        const chunkOff = chunks[chunkIdx]!;
-        const chunkNum = chunkIdx + 1;
-        while (entIdx + 1 < stscEntries.length && chunkNum >= stscEntries[entIdx + 1]![0]) entIdx++;
-        const spc = stscEntries[entIdx]![1];
-        const descIndex = stscEntries[entIdx]![2] || 1;
-        let off = chunkOff;
-        for (let i = 0; i < spc; i++) {
-          if (sampleIdx >= sampleCount) break;
-          const sz = sizes[sampleIdx]!;
-          samples.push({ offset: off, size: sz, descIndex });
-          off += sz;
-          sampleIdx++;
-        }
-      }
-      if (sampleCount > 0 && samples.length === 0) consistent = false;
-      if (samples.length > sampleCount) consistent = false;
-    }
-    if (sampleCount > 0 && samples.length !== sampleCount) consistent = false;
-    tracks.push({ handler, stbl, entries, sampleCount, samples, sampleTableConsistent: consistent });
+    const isEncrypted = entries.some((e) => e.encrypted);
+    const parsed = parseClassicSampleTable(data, stbl, entries.length, isEncrypted);
+    tracks.push({
+      handler,
+      stbl,
+      entries,
+      sampleCount: parsed.sampleCount,
+      samples: parsed.samples,
+      sampleTableConsistent: parsed.consistent,
+    });
   }
   return tracks;
 }
@@ -480,12 +621,8 @@ export function decryptClassicMp4(
       selected = encryptedTracks[0]!;
     } else if (encryptedTracks.length > 1) {
       throw mediaError(`multiple encrypted ${trackName} tracks; cannot disambiguate`);
-    } else if (handlerTracks.length === 1) {
-      selected = handlerTracks[0]!;
-    } else if (handlerTracks.length === 0) {
-      continue;
     } else {
-      throw mediaError(`multiple ${trackName} tracks without encrypted sample description; cannot disambiguate`);
+      continue;
     }
     if (!selected.sampleTableConsistent) {
       throw mediaError(`classic ${trackName} track sample table is inconsistent`);
@@ -513,10 +650,8 @@ export function decryptClassicMp4(
       ? decryptClassicVideoSamples(buf, samplesToDecrypt, key, iv)
       : decryptClassicAudioSamples(buf, samplesToDecrypt, key, iv);
     tracksDecrypted[trackName] = count;
-    if (count > 0) {
-      decryptedHandlers.add(handler);
-      decryptedStblStarts.add(selected.stbl.start);
-    }
+    decryptedHandlers.add(handler);
+    decryptedStblStarts.add(selected.stbl.start);
   }
   if (Object.keys(tracksDecrypted).length === 0) {
     throw mediaError("no matching encrypted tracks decrypted in classic container");

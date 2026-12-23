@@ -8,7 +8,13 @@ import type { HttpClient } from "../net/http.js";
 import { concat, putU32be, putU64be, u16be, u32be, u64be, utf8 } from "../util/bytes.js";
 import { CoreError } from "../util/errors.js";
 import { eachBox, findChild, writeBox, type Box } from "./box.js";
-import { iterRawBoxes, patchClassicCodecBoxes, type ClassicKeyMaterial } from "./classic.js";
+import {
+  classicStsdEntries,
+  iterRawBoxes,
+  parseClassicSampleTable,
+  patchClassicCodecBoxes,
+  type ClassicKeyMaterial,
+} from "./classic.js";
 
 const BLOCK = 16;
 const CLASSIC_VIDEO_OFFSET = 16;
@@ -574,27 +580,26 @@ export async function openClassicMp4Stream(
     if (n) normKeys[k] = n;
   }
 
-  const cleanMoov = copyBytes(rawMoov);
-  const decryptedHandlers = new Set<string>();
-  for (const [handler, trackName] of Object.entries(HANDLER_TO_TRACK_NAME)) {
-    if (normKeys[trackName]) decryptedHandlers.add(handler);
-  }
-  if (decryptedHandlers.size > 0) {
-    patchClassicCodecBoxes(cleanMoov, { handlers: decryptedHandlers, onlyEncrypted: true });
-  }
-
   const moovBox = findChild(rawMoov, 0, rawMoov.byteLength, "moov")!;
-  const cleanMoovBox = findChild(cleanMoov, 0, cleanMoov.byteLength, "moov")!;
-  const cleanTraks: Uint8Array[] = [];
-  eachBox(cleanMoov, cleanMoovBox.dataStart, cleanMoovBox.end, (b) => {
-    if (b.type === "trak") cleanTraks.push(cleanMoov.slice(b.start, b.end));
-  });
 
-  const tracks: ClassicStreamTrack[] = [];
+  interface ParsedStreamTrack {
+    trakIndex: number;
+    trackId: number;
+    handler: string;
+    trackName: string;
+    timescale: number;
+    duration: bigint;
+    samples: ClassicStreamSample[];
+  }
+
+  const parsedTracks: ParsedStreamTrack[] = [];
+  const decryptedHandlers = new Set<string>();
+  const decryptedStblStarts = new Set<number>();
   let trakIndex = 0;
+
   for (const trak of iterRawBoxes(rawMoov, moovBox.dataStart, moovBox.end)) {
     if (trak.type !== "trak") continue;
-    const cleanTrakBox = cleanTraks[trakIndex++]!;
+    const currentTrakIndex = trakIndex++;
     const tkhd = findChild(rawMoov, trak.payload, trak.end, "tkhd");
     const mdia = findChild(rawMoov, trak.payload, trak.end, "mdia");
     if (!tkhd || !mdia) continue;
@@ -616,25 +621,99 @@ export async function openClassicMp4Stream(
     );
     const stbl = findChild(rawMoov, minf.dataStart, minf.end, "stbl");
     if (!stbl) continue;
-    const stsd = findChild(rawMoov, stbl.dataStart, stbl.end, "stsd");
-    const stsz = findChild(rawMoov, stbl.dataStart, stbl.end, "stsz");
-    const stsc = findChild(rawMoov, stbl.dataStart, stbl.end, "stsc");
-    const stco = findChild(rawMoov, stbl.dataStart, stbl.end, "stco");
-    const co64 = findChild(rawMoov, stbl.dataStart, stbl.end, "co64");
+    const stblRaw = { type: "stbl", start: stbl.start, payload: stbl.dataStart, end: stbl.end };
+    const entries = classicStsdEntries(rawMoov, handler, stblRaw);
+    const encryptedEntryIndices = new Set<number>();
+    entries.forEach((e, idx) => {
+      if (e.encrypted) encryptedEntryIndices.add(idx + 1);
+    });
+
+    const trackName = HANDLER_TO_TRACK_NAME[handler] ?? handler;
+    const isTargetEncrypted = encryptedEntryIndices.size > 0 && Boolean(normKeys[trackName]);
+    const tableRes = parseClassicSampleTable(rawMoov, stblRaw, entries.length, isTargetEncrypted);
+
+    if (!tableRes.consistent) {
+      if (isTargetEncrypted || !tableRes.missingBoxes) {
+        throw new CoreError(
+          "unavailable",
+          "mp4.classicStream",
+          `Classic ${trackName} track has invalid, missing, or inconsistent sample table`,
+        );
+      }
+      continue;
+    }
+    if (entries.length === 0) {
+      if (isTargetEncrypted) {
+        throw new CoreError("unavailable", "mp4.classicStream", `Classic ${trackName} track missing stsd`);
+      }
+      continue;
+    }
+    if (tableRes.skippedLargePlaintext) {
+      continue;
+    }
+
     const stts = findChild(rawMoov, stbl.dataStart, stbl.end, "stts");
     const ctts = findChild(rawMoov, stbl.dataStart, stbl.end, "ctts");
     const stss = findChild(rawMoov, stbl.dataStart, stbl.end, "stss");
-    if (!stsd || !stsz || !stsc || (!stco && !co64)) continue;
+    const sampleCount = tableRes.sampleCount;
+    const durations = expandStts(rawMoov, stts, sampleCount);
+    const ctos = expandCtts(rawMoov, ctts, sampleCount);
+    const syncSet = parseStssSet(rawMoov, stss);
 
-    // Inspect encrypted sample entry indices from raw stsd, and plaintext codec from cleanTrakBox.
-    const encryptedEntryIndices = new Set<number>();
-    let entryIdx = 0;
-    eachBox(rawMoov, stsd.dataStart + 8, stsd.end, (e) => {
-      entryIdx++;
-      if (["drms", "drmi", "p608", "enca", "encv", "encs"].includes(e.type)) {
-        encryptedEntryIndices.add(entryIdx);
-      }
+    const samples: ClassicStreamSample[] = new Array<ClassicStreamSample>(sampleCount);
+    let dts = 0n;
+    for (let sIdx = 0; sIdx < sampleCount; sIdx++) {
+      const sp = tableRes.samples[sIdx]!;
+      const dur = durations[sIdx]!;
+      samples[sIdx] = {
+        index: sIdx,
+        offset: sp.offset,
+        size: sp.size,
+        duration: dur,
+        decodeTime: dts,
+        compositionOffset: ctos[sIdx]!,
+        isSync: syncSet ? syncSet.has(sIdx + 1) : true,
+        encrypted: encryptedEntryIndices.has(sp.descIndex),
+        descIndex: sp.descIndex,
+      };
+      dts += BigInt(dur);
+    }
+
+    if (isTargetEncrypted) {
+      decryptedHandlers.add(handler);
+      decryptedStblStarts.add(stbl.start);
+    }
+
+    parsedTracks.push({
+      trakIndex: currentTrakIndex,
+      trackId,
+      handler,
+      trackName,
+      timescale,
+      duration,
+      samples,
     });
+  }
+
+  // Patch cleanMoov only after every target encrypted track has passed validation,
+  // restricting box rewrites to the exact validated track stbl offsets.
+  const cleanMoov = copyBytes(rawMoov);
+  if (decryptedStblStarts.size > 0) {
+    patchClassicCodecBoxes(cleanMoov, {
+      handlers: decryptedHandlers,
+      trackStblStarts: decryptedStblStarts,
+      onlyEncrypted: true,
+    });
+  }
+
+  const cleanMoovBox = findChild(cleanMoov, 0, cleanMoov.byteLength, "moov")!;
+  const cleanTraks: Uint8Array[] = [];
+  eachBox(cleanMoov, cleanMoovBox.dataStart, cleanMoovBox.end, (b) => {
+    if (b.type === "trak") cleanTraks.push(cleanMoov.slice(b.start, b.end));
+  });
+
+  const tracks: ClassicStreamTrack[] = parsedTracks.map((pt) => {
+    const cleanTrakBox = cleanTraks[pt.trakIndex]!;
     let codec = "";
     const cleanMdia = findChild(cleanTrakBox, 8, cleanTrakBox.byteLength, "mdia");
     const cleanMinf = cleanMdia ? findChild(cleanTrakBox, cleanMdia.dataStart, cleanMdia.end, "minf") : null;
@@ -645,77 +724,17 @@ export async function openClassicMp4Stream(
         if (!codec) codec = e.type;
       });
     }
-
-    const fixedSize = u32be(rawMoov, stsz.dataStart + 4);
-    const sampleCount = u32be(rawMoov, stsz.dataStart + 8);
-    const sizes = new Array<number>(sampleCount);
-    if (fixedSize !== 0) {
-      sizes.fill(fixedSize);
-    } else {
-      for (let i = 0; i < sampleCount; i++) sizes[i] = u32be(rawMoov, stsz.dataStart + 12 + i * 4);
-    }
-
-    const chunks: number[] = [];
-    if (stco) {
-      const cnt = u32be(rawMoov, stco.dataStart + 4);
-      for (let i = 0; i < cnt; i++) chunks.push(u32be(rawMoov, stco.dataStart + 8 + i * 4));
-    } else if (co64) {
-      const cnt = u32be(rawMoov, co64.dataStart + 4);
-      for (let i = 0; i < cnt; i++) chunks.push(Number(u64be(rawMoov, co64.dataStart + 8 + i * 8)));
-    }
-
-    const stscCnt = u32be(rawMoov, stsc.dataStart + 4);
-    const stscEntries: Array<[number, number, number]> = [];
-    for (let i = 0; i < stscCnt; i++) {
-      const p = stsc.dataStart + 8 + i * 12;
-      stscEntries.push([u32be(rawMoov, p), u32be(rawMoov, p + 4), u32be(rawMoov, p + 8)]);
-    }
-
-    const durations = expandStts(rawMoov, stts, sampleCount);
-    const ctos = expandCtts(rawMoov, ctts, sampleCount);
-    const syncSet = parseStssSet(rawMoov, stss);
-
-    const samples: ClassicStreamSample[] = [];
-    let sIdx = 0;
-    let entIdx = 0;
-    let dts = 0n;
-    for (let cIdx = 0; cIdx < chunks.length && sIdx < sampleCount; cIdx++) {
-      const chunkNum = cIdx + 1;
-      while (entIdx + 1 < stscEntries.length && chunkNum >= stscEntries[entIdx + 1]![0]) entIdx++;
-      const spc = stscEntries[entIdx]![1];
-      const descIdx = stscEntries[entIdx]![2] || 1;
-      let pos = chunks[cIdx]!;
-      for (let k = 0; k < spc && sIdx < sampleCount; k++) {
-        const sz = sizes[sIdx]!;
-        const dur = durations[sIdx]!;
-        samples.push({
-          index: sIdx,
-          offset: pos,
-          size: sz,
-          duration: dur,
-          decodeTime: dts,
-          compositionOffset: ctos[sIdx]!,
-          isSync: syncSet ? syncSet.has(sIdx + 1) : true,
-          encrypted: encryptedEntryIndices.has(descIdx),
-          descIndex: descIdx,
-        });
-        pos += sz;
-        dts += BigInt(dur);
-        sIdx++;
-      }
-    }
-
-    tracks.push({
-      trackId,
-      handler,
-      trackName: HANDLER_TO_TRACK_NAME[handler] ?? handler,
-      codec: codec || (handler === "vide" ? "avc1" : "mp4a"),
-      timescale,
-      duration,
-      samples,
+    return {
+      trackId: pt.trackId,
+      handler: pt.handler,
+      trackName: pt.trackName,
+      codec: codec || (pt.handler === "vide" ? "avc1" : "mp4a"),
+      timescale: pt.timescale,
+      duration: pt.duration,
+      samples: pt.samples,
       cleanTrakBox,
-    });
-  }
+    };
+  });
 
   return new ClassicStreamReader(source, tracks, normKeys, cleanMoov, moovOffset, moovSize);
 }
