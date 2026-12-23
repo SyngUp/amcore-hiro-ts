@@ -286,6 +286,8 @@ export class Client {
   private readonly radioCerts = new Map<string, Uint8Array>();
   private ampTokenFlight: Promise<AMPTokens> | null = null;
   private webAmpClient: AmpApiClient | null = null;
+  private sessionGeneration = 1;
+  private tokenVersion = 0;
 
   constructor(device: DeviceProfileFile, session: StoreSessionFile, opts: ClientOptions) {
     this.device = device;
@@ -774,11 +776,31 @@ export class Client {
     return createFairPlayKey(unwrapped.key, unwrapped.iv, keyUri, ckc);
   }
 
+  /** Current monotonic token version (used to fence rejected token refreshes, Go #7). */
+  get currentTokenVersion(): number {
+    return this.tokenVersion;
+  }
+
+  /**
+   * Atomically replaces the active session (e.g. after a re-login), bumping
+   * `sessionGeneration` so any stale in-flight `ampTokens()` refresh cannot
+   * overwrite the replacement login (Go #7 `2e0a562`).
+   */
+  replaceSession(nextSession: StoreSessionFile): void {
+    this.sessionGeneration++;
+    this.tokenVersion++;
+    this.ampTokenFlight = null;
+    for (const k of Object.keys(this.session)) delete (this.session as unknown as Record<string, unknown>)[k];
+    Object.assign(this.session, nextSession);
+  }
+
   // --- AMP Tokens (signed-actions /apiToken -> createMusicToken) ---
 
-  async ampTokens(forceRefresh = false, signal?: AbortSignal): Promise<AMPTokens> {
+  async ampTokens(forceRefresh = false, signal?: AbortSignal, rejectedVersion?: number): Promise<AMPTokens> {
+    const effectiveForce =
+      forceRefresh && (rejectedVersion === undefined || rejectedVersion === this.tokenVersion);
     if (
-      !forceRefresh &&
+      !effectiveForce &&
       this.session.mediaUserToken &&
       isApiTokenFresh(this.session.apiToken, this.session.apiTokenExpiresAt, Date.now() / 1000, DEFAULT_TOKEN_EXPIRY_SKEW_SEC)
     ) {
@@ -790,22 +812,34 @@ export class Client {
       };
     }
     if (this.ampTokenFlight) return this.ampTokenFlight;
-    this.ampTokenFlight = (async () => {
+    const gen = this.sessionGeneration;
+    let flight!: Promise<AMPTokens>;
+    flight = (async () => {
       try {
         const bag = await this.loadBag(signal);
         const sap = await this.ensureSAP(signal);
         const fresh = await acquireAMPTokens(this.http, this.device, this.session, { bag, sap, signal });
+        if (this.sessionGeneration !== gen) {
+          return {
+            apiToken: this.session.apiToken ?? fresh.apiToken,
+            mediaUserToken: this.session.mediaUserToken ?? fresh.mediaUserToken,
+            apiTokenExpiresAt: this.session.apiTokenExpiresAt ?? fresh.apiTokenExpiresAt,
+            acquiredAt: this.session.ampAcquiredAt ?? fresh.acquiredAt,
+          };
+        }
         this.session.apiToken = fresh.apiToken;
         this.session.apiTokenExpiresAt = fresh.apiTokenExpiresAt;
         this.session.mediaUserToken = fresh.mediaUserToken;
         this.session.ampAcquiredAt = fresh.acquiredAt;
+        this.tokenVersion++;
         await this.onSessionUpdated?.(this.session);
         return fresh;
       } finally {
-        this.ampTokenFlight = null;
+        if (this.ampTokenFlight === flight) this.ampTokenFlight = null;
       }
     })();
-    return this.ampTokenFlight;
+    this.ampTokenFlight = flight;
+    return flight;
   }
 
   async mediaUserToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {

@@ -81,6 +81,25 @@ export function getLibraryPlaylists(
   });
 }
 
+/** Lists user library music videos (`/v1/me/library/music-videos`, Go #63). */
+export function getLibraryMusicVideos(
+  client: AmpApiClient,
+  mediaUserToken: string,
+  opts?: PageOptions,
+): Promise<LibraryPage> {
+  return client.requestJson<LibraryPage>({
+    pathOrUrl: "/v1/me/library/music-videos",
+    query: {
+      l: client.language,
+      limit: String(opts?.limit ?? 100),
+      offset: opts?.offset ? String(opts.offset) : undefined,
+      include: "catalog",
+    },
+    mediaUserToken,
+    signal: opts?.signal,
+  });
+}
+
 export function getLibraryPlaylist(
   client: AmpApiClient,
   mediaUserToken: string,

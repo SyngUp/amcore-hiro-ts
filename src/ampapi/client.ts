@@ -9,6 +9,7 @@ import { CoreError } from "../util/errors.js";
 import { formatArtworkUrl, storefrontCountryCode, type AppleMusicUrlType } from "./url.js";
 
 export const DEFAULT_API_BASE = "https://amp-api.music.apple.com";
+export const DEFAULT_EDGE_API_BASE = "https://amp-api-edge.music.apple.com";
 export const DEFAULT_WEB_PLAYER_BASE = "https://music.apple.com";
 export const DEFAULT_WEB_PLAYBACK_URL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
 export const DEFAULT_WEB_PLAYBACK_LICENSE_URL =
@@ -42,6 +43,8 @@ export interface AmpApiConfig {
   developerTokenProvider?: DeveloperTokenProvider;
   onMediaUserTokenRejected?: MediaUserTokenRefreshFn;
   apiBase?: string;
+  /** Optional Apple Music Edge API base with automatic primary fallback on GET (Go #43/#49). Set `""` to disable. */
+  edgeApiBase?: string;
   webPlayerBase?: string;
   webPlaybackUrl?: string;
   webPlaybackLicenseUrl?: string;
@@ -71,12 +74,19 @@ export interface ArtworkColors {
   textColor4?: string;
 }
 
+export interface ArtistCredit {
+  id: string;
+  name: string;
+}
+
 export interface CatalogSong {
   id: string;
   name: string;
   artistName: string;
   /** Structured per-track artist names from `relationships.artists.data` (AMDL multi-artist tags). */
   artists?: string[];
+  /** Ordered artist identities (id + name) from `relationships.artists.data` (Go #42). */
+  artistCredits?: ArtistCredit[];
   albumName: string;
   composerName?: string;
   genreNames: string[];
@@ -96,10 +106,13 @@ export interface CatalogSong {
   albumArtworkUrl?: string;
   artworkColors?: ArtworkColors;
   enhancedHls?: string;
+  previewUrl?: string;
   albumId?: string;
   albumArtist?: string;
   /** Structured album artist names (empty for compilations so multi-artist lists don't leak onto "Various Artists"). */
   albumArtists?: string[];
+  /** Ordered album artist identities (id + name, Go #42). */
+  albumArtistCredits?: ArtistCredit[];
   artistId?: string;
   copyright?: string;
   recordLabel?: string;
@@ -118,6 +131,7 @@ export interface CatalogCollection {
   name: string;
   artist?: string;
   artists?: string[];
+  artistCredits?: ArtistCredit[];
   artworkUrl?: string;
   artworkColors?: ArtworkColors;
   artistId?: string;
@@ -265,13 +279,19 @@ function parseArtwork(v: unknown): { url?: string; colors?: ArtworkColors } {
   };
 }
 
-function extractArtistNames(data: unknown[]): string[] {
-  const names: string[] = [];
+function extractArtistCredits(data: unknown[]): ArtistCredit[] {
+  const credits: ArtistCredit[] = [];
   for (const item of data) {
-    const name = asStr(asObj(asObj(item)?.attributes)?.name).trim();
-    if (name) names.push(name);
+    const obj = asObj(item);
+    const id = asStr(obj?.id).trim();
+    const name = asStr(asObj(obj?.attributes)?.name).trim();
+    if (name) credits.push({ id, name });
   }
-  return names;
+  return credits;
+}
+
+function extractArtistNames(data: unknown[]): string[] {
+  return extractArtistCredits(data).map((c) => c.name);
 }
 
 /** Derives per-disc track totals from an album's track list (aligned with AMDL `discTrackTotals`). */
@@ -360,17 +380,22 @@ export function normalizeSong(raw: unknown): CatalogSong | null {
     ? (asObj(firstAlbumRels?.artists)?.data as unknown[])
     : [];
   const isCompilation = firstAlbumAttrs?.isCompilation === true;
-  const albumArtists = !isCompilation ? extractArtistNames(firstAlbumArtistsData) : [];
+  const albumArtistCredits = !isCompilation ? extractArtistCredits(firstAlbumArtistsData) : [];
+  const albumArtists = albumArtistCredits.map((c) => c.name);
   const firstAlbumArt = parseArtwork(firstAlbumAttrs?.artwork);
   const artistsData = Array.isArray(asObj(rels?.artists)?.data) ? (asObj(rels?.artists)?.data as unknown[]) : [];
   const firstArtist = asObj(artistsData[0]);
-  const artists = extractArtistNames(artistsData);
+  const artistCredits = extractArtistCredits(artistsData);
+  const artists = artistCredits.map((c) => c.name);
+  const previews = Array.isArray(attrs.previews) ? (attrs.previews as unknown[]) : [];
+  const previewUrl = asStr(asObj(previews[0])?.url) || undefined;
 
   return {
     id,
     name: asStr(attrs.name),
     artistName: asStr(attrs.artistName),
     artists: artists.length > 0 ? artists : undefined,
+    artistCredits: artistCredits.length > 0 ? artistCredits : undefined,
     albumName: asStr(attrs.albumName) || asStr(firstAlbumAttrs?.name),
     composerName: asStr(attrs.composerName) || undefined,
     genreNames: asStrArray(attrs.genreNames),
@@ -388,9 +413,11 @@ export function normalizeSong(raw: unknown): CatalogSong | null {
     albumArtworkUrl: firstAlbumArt.url,
     artworkColors: art.colors,
     enhancedHls: asStr(asObj(attrs.extendedAssetUrls)?.enhancedHls) || undefined,
+    previewUrl,
     albumId: asStr(firstAlbum?.id) || undefined,
     albumArtist: asStr(firstAlbumAttrs?.artistName) || undefined,
     albumArtists: albumArtists.length > 0 ? albumArtists : undefined,
+    albumArtistCredits: albumArtistCredits.length > 0 ? albumArtistCredits : undefined,
     artistId: asStr(firstArtist?.id) || undefined,
     copyright: asStr(firstAlbumAttrs?.copyright) || undefined,
     recordLabel: asStr(firstAlbumAttrs?.recordLabel) || undefined,
@@ -488,6 +515,7 @@ export class AmpApiClient {
   readonly language: string;
   readonly gate: RequestGate;
   readonly apiBase: string;
+  readonly edgeApiBase: string;
   readonly webPlayerBase: string;
   readonly webPlaybackUrl: string;
   readonly webPlaybackLicenseUrl: string;
@@ -508,6 +536,12 @@ export class AmpApiClient {
     this.tokenTtlMs = cfg.tokenTtlMs && cfg.tokenTtlMs > 0 ? cfg.tokenTtlMs : 12 * 3600 * 1000;
     this.gate = cfg.gate ?? new RequestGate({ maxConcurrent: 4, requestsPerSecond: 8, burst: 8 });
     this.apiBase = (cfg.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+    this.edgeApiBase =
+      cfg.edgeApiBase !== undefined
+        ? cfg.edgeApiBase.replace(/\/+$/, "")
+        : this.apiBase === DEFAULT_API_BASE
+          ? DEFAULT_EDGE_API_BASE
+          : "";
     this.webPlayerBase = (cfg.webPlayerBase || DEFAULT_WEB_PLAYER_BASE).replace(/\/+$/, "");
     this.webPlaybackUrl = cfg.webPlaybackUrl || DEFAULT_WEB_PLAYBACK_URL;
     this.webPlaybackLicenseUrl = cfg.webPlaybackLicenseUrl || DEFAULT_WEB_PLAYBACK_LICENSE_URL;
@@ -520,7 +554,8 @@ export class AmpApiClient {
       const clean = h.trim().toLowerCase();
       if (clean) hosts.add(clean);
     }
-    for (const raw of [this.apiBase, this.webPlaybackUrl, this.webPlaybackLicenseUrl]) {
+    for (const raw of [this.apiBase, this.edgeApiBase, this.webPlaybackUrl, this.webPlaybackLicenseUrl]) {
+      if (!raw) continue;
       try {
         hosts.add(new URL(raw).hostname.toLowerCase());
       } catch {
@@ -605,19 +640,27 @@ export class AmpApiClient {
     priority?: RequestPriority;
     signal?: AbortSignal;
   }): Promise<T> {
-    const rawUrl = opts.pathOrUrl.startsWith("http://") || opts.pathOrUrl.startsWith("https://")
-      ? opts.pathOrUrl
-      : `${this.apiBase}${opts.pathOrUrl.startsWith("/") ? "" : "/"}${opts.pathOrUrl}`;
-    const u = new URL(rawUrl);
-    if (opts.query) {
-      for (const [k, v] of Object.entries(opts.query)) {
-        if (v !== undefined && v !== "") u.searchParams.set(k, v);
-      }
-    }
-    const finalUrl = u.toString();
-    assertAllowedCredentialURL(finalUrl, this.allowedHosts, this.allowInsecureHttp);
-
+    const isRelative = !opts.pathOrUrl.startsWith("http://") && !opts.pathOrUrl.startsWith("https://");
     const method = (opts.method ?? "GET").toUpperCase();
+    const useEdge = Boolean(isRelative && method === "GET" && this.edgeApiBase && this.edgeApiBase !== this.apiBase);
+    const buildUrl = (base: string): string => {
+      const raw = isRelative
+        ? `${base}${opts.pathOrUrl.startsWith("/") ? "" : "/"}${opts.pathOrUrl}`
+        : opts.pathOrUrl;
+      const u = new URL(raw);
+      if (opts.query) {
+        for (const [k, v] of Object.entries(opts.query)) {
+          if (v !== undefined && v !== "") u.searchParams.set(k, v);
+        }
+      }
+      const built = u.toString();
+      assertAllowedCredentialURL(built, this.allowedHosts, this.allowInsecureHttp);
+      return built;
+    };
+    const primaryUrl = buildUrl(this.apiBase);
+    const u = new URL(primaryUrl);
+    const edgeUrl = useEdge ? buildUrl(this.edgeApiBase) : "";
+
     const userHdrName = opts.userTokenHeader ?? "Media-User-Token";
     let mut = opts.mediaUserToken?.trim() ?? "";
     const payload = opts.body !== undefined ? utf8(JSON.stringify(opts.body)) : undefined;
@@ -635,10 +678,19 @@ export class AmpApiClient {
       if (mut) headers[userHdrName] = mut;
       if (payload) headers["Content-Type"] = "application/json";
 
-      const resp = await this.gate.run(
-        () => this.http.do({ method, url: finalUrl, headers, body: payload, signal: opts.signal }),
-        { priority: opts.priority ?? "data", signal: opts.signal },
-      );
+      const doReq = async () => {
+        if (edgeUrl) {
+          try {
+            const edgeResp = await this.http.do({ method, url: edgeUrl, headers, body: payload, signal: opts.signal });
+            if (edgeResp.status < 500 && edgeResp.status !== 404) return edgeResp;
+          } catch {
+            // Fall back to primary API base on edge transport errors (Go #43/#49).
+          }
+        }
+        return this.http.do({ method, url: primaryUrl, headers, body: payload, signal: opts.signal });
+      };
+
+      const resp = await this.gate.run(doReq, { priority: opts.priority ?? "data", signal: opts.signal });
 
       if (resp.status === 429 && attempt < 2) {
         const retryMs = RequestGate.parseRetryAfterMs(header(resp, "retry-after"));
@@ -804,7 +856,8 @@ export class AmpApiClient {
     const albumArtist = asStr(attrs.artistName) || undefined;
     const isCompilation = attrs.isCompilation === true;
     const albumArtistsData = Array.isArray(asObj(rels?.artists)?.data) ? (asObj(rels?.artists)?.data as unknown[]) : [];
-    const albumArtists = !isCompilation ? extractArtistNames(albumArtistsData) : [];
+    const albumArtistCredits = !isCompilation ? extractArtistCredits(albumArtistsData) : [];
+    const albumArtists = albumArtistCredits.map((c) => c.name);
     const albumArtistId = asStr(asObj(albumArtistsData[0])?.id) || undefined;
     const albumRelease = asStr(attrs.releaseDate) || undefined;
     const copyright = asStr(attrs.copyright) || undefined;
@@ -853,6 +906,7 @@ export class AmpApiClient {
       name: albumName,
       artist: albumArtist,
       artists: albumArtists.length > 0 ? albumArtists : undefined,
+      artistCredits: albumArtistCredits.length > 0 ? albumArtistCredits : undefined,
       artworkUrl: art.url,
       artworkColors: art.colors,
       artistId: albumArtistId,
@@ -954,6 +1008,31 @@ export class AmpApiClient {
       artworkUrl: art.url,
       artworkColors: art.colors,
     };
+  }
+
+  /** Lists catalog music videos for an artist (`/v1/catalog/{sf}/artists/{id}/music-videos`, Go #63). */
+  async getArtistMusicVideos(
+    storefront: string,
+    artistId: string,
+    opts?: { limit?: number; offset?: number; mediaUserToken?: string; signal?: AbortSignal },
+  ): Promise<{ videos: CatalogSong[]; next?: string }> {
+    const doc = await this.requestJson<{ data?: unknown[]; next?: string }>({
+      pathOrUrl: `/v1/catalog/${encodeURIComponent(storefront)}/artists/${encodeURIComponent(artistId)}/music-videos`,
+      query: {
+        l: this.language,
+        limit: String(opts?.limit ?? 25),
+        offset: opts?.offset ? String(opts.offset) : undefined,
+        include: "artists,albums",
+      },
+      mediaUserToken: opts?.mediaUserToken,
+      signal: opts?.signal,
+    });
+    const videos: CatalogSong[] = [];
+    for (const item of doc.data ?? []) {
+      const s = normalizeSong(item);
+      if (s) videos.push({ ...s, kind: "music-videos" });
+    }
+    return { videos, next: asStr(doc.next) || undefined };
   }
 
   async getMusicVideo(

@@ -81,6 +81,7 @@ export class Manager {
   private readonly classicSeedContextFactory?: (record: AccountRecord) => ClassicSeedContext;
   private readonly leases = new Map<string, LeaseState>();
   private readonly leaseFlights = new Map<string, Promise<LeaseState>>();
+  private readonly loginFlights = new Map<string, Promise<ManagedAccountSummary>>();
   private defaultAccountId = "";
 
   private constructor(opts: ManagerOptions) {
@@ -270,6 +271,8 @@ export class Manager {
 
   /**
    * Provisions a device (if needed) and logs in with Apple ID + password (+ optional 6-digit 2FA code).
+   * Serializes concurrent logins/automatic relogins for the same email so callers share one
+   * refreshed session instead of racing (Hiro `1c870e1`).
    * Throws TwoFactorRequiredError if Apple requests a 6-digit code (-22947).
    */
   async login(
@@ -277,18 +280,35 @@ export class Manager {
     password: string,
     opts?: LoginOptions & { region?: string; setDefault?: boolean },
   ): Promise<ManagedAccountSummary> {
-    const existing = this.findAccount(email);
-    const { device, session } = await provisionAndLogin(this.http, email, password, {
-      ...opts,
-      existingDevice: opts?.existingDevice ?? existing?.record.device ?? null,
-    });
-    return this.importAccount({
-      device,
-      session,
-      username: email,
-      region: opts?.region,
-      setDefault: opts?.setDefault ?? true,
-    });
+    const flightKey = email.trim().toLowerCase();
+    const existingFlight = this.loginFlights.get(flightKey);
+    if (existingFlight) return existingFlight;
+
+    let flight!: Promise<ManagedAccountSummary>;
+    flight = (async () => {
+      try {
+        const existing = this.findAccount(email);
+        const { device, session } = await provisionAndLogin(this.http, email, password, {
+          ...opts,
+          existingDevice: opts?.existingDevice ?? existing?.record.device ?? null,
+        });
+        if (existing) existing.client.replaceSession(session);
+        return await this.importAccount({
+          device,
+          session,
+          sids: existing?.record.sidsB64 ? fromB64(existing.record.sidsB64) : undefined,
+          username: email,
+          region: opts?.region ?? existing?.record.region,
+          setDefault: opts?.setDefault ?? true,
+        });
+      } finally {
+        if (this.loginFlights.get(flightKey) === flight) {
+          this.loginFlights.delete(flightKey);
+        }
+      }
+    })();
+    this.loginFlights.set(flightKey, flight);
+    return flight;
   }
 
   private findAccount(selector: string): ManagedAccount | undefined {

@@ -193,27 +193,42 @@ export function resolveStorefrontLanguage(
 }
 
 const MAX_ARTWORK_TOKEN = "10000x0w-999";
+const ORIGINAL_SIZE_TOKEN = "0x0ss";
 const ARTWORK_THUMB_RE = /^https?:\/\/is\d-ssl\.mzstatic\.com\/image\/thumb/i;
 const ARTWORK_ORIGINAL_BASE = "https://a5.mzstatic.com/us/r1000/0";
 const LOOKUP_ARTWORK_DIM_RE = /\/\d+x\d+([a-zA-Z0-9._-]+)$/;
 
 export interface FormatArtworkOptions {
-  size?: number | "max";
+  size?: number | "max" | "original" | "0x0ss";
   maxWidth?: number;
   maxHeight?: number;
-  variant?: "" | "max" | "original";
+  variant?: "" | "max" | "original" | "0x0ss";
+  /** Optional JPEG quality suffix (1–100, e.g. 85 -> `600x600bb-85.jpg`, Go #51). */
+  quality?: number;
+  /** Output image format extension ("jpg" | "png" | "webp"). Default "jpg". */
+  format?: "jpg" | "png" | "webp";
 }
 
 /**
  * Expands an Apple Music artwork URL template (`{w}x{h}bb.{f}`) or lookup URL.
- * Supports `variant: "max"` (`10000x0w-999`) and `variant: "original"` (un-resampled master, Hiro 697784e).
+ * Supports:
+ * - `variant: "max"` (`10000x0w-999`)
+ * - `variant: "original"` (un-resampled master on a5.mzstatic.com, Hiro 697784e)
+ * - `variant: "0x0ss"` or `size: "0x0ss"` (original resolution via `0x0ss`, Go #51)
+ * - `quality` JPEG quality suffix (`-85`, Go #51)
  */
 export function formatArtworkUrl(template: string, opts: FormatArtworkOptions = {}): string {
   const url = (template ?? "").trim();
   if (!url) return "";
+  const ext = (opts.format ?? "jpg").trim().toLowerCase() || "jpg";
+  const qSuffix =
+    opts.quality !== undefined && Number.isFinite(opts.quality) && opts.quality >= 1 && opts.quality <= 100 && ext === "jpg"
+      ? `-${Math.trunc(opts.quality)}`
+      : "";
   let mode = (opts.variant ?? "").trim().toLowerCase();
-  if (typeof opts.size === "string" && opts.size.trim().toLowerCase() === "max") {
-    mode = "max";
+  if (typeof opts.size === "string") {
+    const sLow = opts.size.trim().toLowerCase();
+    if (sLow === "max" || sLow === "original" || sLow === "0x0ss") mode = sLow;
   }
   if (mode === "original") {
     const rewritten = url.replace(ARTWORK_THUMB_RE, ARTWORK_ORIGINAL_BASE);
@@ -221,12 +236,22 @@ export function formatArtworkUrl(template: string, opts: FormatArtworkOptions = 
     const idx = rewritten.lastIndexOf("/");
     return idx > 0 ? rewritten.slice(0, idx) : rewritten;
   }
-  if (mode === "max") {
+  if (mode === "0x0ss") {
+    const token = `${ORIGINAL_SIZE_TOKEN}${qSuffix}.${ext}`;
     if (url.includes("{w}x{h}")) {
-      return url.replace(/\{w\}x\{h\}[^/?#]*/i, `${MAX_ARTWORK_TOKEN}.jpg`);
+      return url.replace(/\{w\}x\{h\}[^/?#]*/i, token);
     }
     const m = LOOKUP_ARTWORK_DIM_RE.exec(url);
-    if (m) return `${url.slice(0, m.index)}/${MAX_ARTWORK_TOKEN}.jpg`;
+    if (m) return `${url.slice(0, m.index)}/${token}`;
+    return url;
+  }
+  if (mode === "max") {
+    const token = `${MAX_ARTWORK_TOKEN}.${ext}`;
+    if (url.includes("{w}x{h}")) {
+      return url.replace(/\{w\}x\{h\}[^/?#]*/i, token);
+    }
+    const m = LOOKUP_ARTWORK_DIM_RE.exec(url);
+    if (m) return `${url.slice(0, m.index)}/${token}`;
     return url;
   }
   const target = typeof opts.size === "number" && opts.size > 0 ? Math.trunc(opts.size) : 600;
@@ -236,9 +261,13 @@ export function formatArtworkUrl(template: string, opts: FormatArtworkOptions = 
     return url
       .replace(/\{w\}/gi, String(w))
       .replace(/\{h\}/gi, String(h))
-      .replace(/\{f\}/gi, "jpg");
+      .replace(/\{f\}/gi, ext)
+      .replace(new RegExp(`\\.${ext}$`, "i"), `${qSuffix}.${ext}`);
   }
   const m = LOOKUP_ARTWORK_DIM_RE.exec(url);
-  if (m) return `${url.slice(0, m.index)}/${w}x${h}${m[1]}`;
+  if (m) {
+    const tail = qSuffix ? m[1]!.replace(/\.(jpg|jpeg)$/i, `${qSuffix}.jpg`) : m[1]!;
+    return `${url.slice(0, m.index)}/${w}x${h}${tail}`;
+  }
   return url;
 }
