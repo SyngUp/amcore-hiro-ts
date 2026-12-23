@@ -58,6 +58,8 @@ export interface AccountRecord {
   region?: string;
   device: DeviceProfileFile;
   session: StoreSessionFile;
+  /** Optional base64-encoded `IC-Info.sids` for Classic media seed derivation (Go #67 / classic_seed.go). */
+  sidsB64?: string;
   updatedAt: number;
 }
 

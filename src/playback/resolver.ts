@@ -251,14 +251,16 @@ export class PlaybackResolver {
 
   private async resolveFairPlayTrack(req: PlaybackRequest): Promise<ResolvedStream> {
     const client = this.manager.client(req.selector);
+    const reqQualityLower = (req.quality ?? "").trim().toLowerCase();
+    const wantsClassicAudio = reqQualityLower === "aac-classic" || reqQualityLower === "classic";
     const dispatch = await client.dispatch(req.id, {
       signal: req.signal,
       onTrace: req.onTrace,
-      bootstrap: req.video ? true : undefined,
+      bootstrap: req.video || wantsClassicAudio ? true : undefined,
     });
 
     const classicAssets = dispatch.classicAssets ?? [];
-    let wantsClassic = classicAssets.length > 0 && (req.video === true || !dispatch.hlsUrl);
+    let wantsClassic = classicAssets.length > 0 && (req.video === true || wantsClassicAudio || !dispatch.hlsUrl);
     if (wantsClassic && req.video === true) {
       try {
         normalizeVideoQuality(req.videoQuality ?? "best");
@@ -269,7 +271,7 @@ export class PlaybackResolver {
     }
     let classicAsset: ClassicAsset | null = null;
     if (wantsClassic) {
-      const preferVideo = req.video === true || classicAssets.some((a) => a.isVideo);
+      const preferVideo = req.video === true || (!wantsClassicAudio && classicAssets.some((a) => a.isVideo));
       try {
         classicAsset = selectClassicAsset(classicAssets, {
           videoQuality: req.videoQuality ?? "best",

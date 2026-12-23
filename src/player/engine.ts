@@ -8,6 +8,7 @@ import type { AmpApiClient } from "../ampapi/client.js";
 import { PREFETCH_KEY, type Segment } from "../hls/audio.js";
 import type { Manager } from "../manager.js";
 import {
+  decryptClassicMp4,
   decryptFragmentDetailed,
   plausibilityChecker,
   type FragmentKeyset,
@@ -271,6 +272,11 @@ export class PlayerEngine {
         return;
       }
 
+      if (stream.classic) {
+        await this.startClassicPlayback(input, stream);
+        return;
+      }
+
       if (!stream.mediaPlaylist || !stream.cleanInit) {
         throw new CoreError("unavailable", "player.play", `track ${input.id} has no playable HLS playlist`);
       }
@@ -454,6 +460,59 @@ export class PlayerEngine {
       const transfer = copies.map((c) => c.buffer);
       this.workletNode.port.postMessage({ type: "push", planes: copies }, transfer);
     }
+  }
+
+  private async startClassicPlayback(input: PlayerTrackInput, stream: ResolvedStream): Promise<void> {
+    const classic = stream.classic!;
+    const client = this.manager.client(input.selector);
+    const ac = new AbortController();
+    this.streamAbort = ac;
+
+    const resp = await fetchDirectWithFallback({
+      label: "classic-audio",
+      url: classic.asset.url,
+      directHttp: this.directHttp,
+      fallbackHttp: client.http,
+      fallbackHeaders: { "User-Agent": client.userAgent },
+      signal: ac.signal,
+      onTrace: this.onTrace,
+    });
+    if (ac.signal.aborted) return;
+
+    const decrypted = decryptClassicMp4(resp.body, classic.keysByTrack);
+    if (!this.audioCtx) {
+      throw new CoreError("unsupported", "player.classic", "AudioContext unavailable for Classic audio decoding");
+    }
+    const copy = new ArrayBuffer(decrypted.data.byteLength);
+    new Uint8Array(copy).set(decrypted.data);
+    const audioBuf = await this.audioCtx.decodeAudioData(copy);
+    if (ac.signal.aborted) return;
+
+    this.workletNode?.port.postMessage({ type: "reset", frameOffset: 0 });
+    this.workletNode?.port.postMessage({ type: "play" });
+    await this.audioCtx.resume();
+    this.setState("playing");
+    this.reportActivityStart(input, stream, 0);
+
+    const chCount = Math.min(2, Math.max(1, audioBuf.numberOfChannels));
+    const total = audioBuf.length;
+    const chunkSamples = 4096;
+    for (let off = 0; off < total; off += chunkSamples) {
+      if (ac.signal.aborted) return;
+      const n = Math.min(chunkSamples, total - off);
+      const planes: Float32Array[] = [];
+      for (let c = 0; c < chCount; c++) {
+        planes.push(audioBuf.getChannelData(c).slice(off, off + n));
+      }
+      this.pushPcmFrame({
+        channels: planes,
+        samples: n,
+        sampleRate: audioBuf.sampleRate,
+        timestampUs: Math.round((off / audioBuf.sampleRate) * 1_000_000),
+      });
+      this.bufferedFrames += n;
+    }
+    this.workletNode?.port.postMessage({ type: "eof" });
   }
 
   private async startRadioPlayback(input: PlayerTrackInput, stream: ResolvedStream): Promise<void> {

@@ -34,3 +34,4 @@ export * from "./decrypt.js";
 export * from "./mux.js";
 export * from "./progressive.js";
 export * from "./classic.js";
+export * from "./classic-stream.js";

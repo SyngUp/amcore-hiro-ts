@@ -189,6 +189,15 @@ export class ClassicSeedContext implements ClassicSeedProvider {
     return this.accountMaterial !== null || this.accountFields !== null;
   }
 
+  setAccountMaterial(
+    icInfoSids: Uint8Array | ArrayBufferView,
+    androidId: string,
+    mid60: Uint8Array | ArrayBufferView,
+  ): void {
+    this.accountMaterial = validateAccountMaterial(icInfoSids, androidId, mid60);
+    this.cache.clear();
+  }
+
   setAccountFields(
     x16: Uint8Array | ArrayBufferView,
     context384: Uint8Array | ArrayBufferView,

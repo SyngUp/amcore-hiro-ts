@@ -371,6 +371,16 @@ function classicSampleEntryChildren(
   return [];
 }
 
+function extractClassicSinfFrma(buf: Uint8Array, sinf: RawBox): string | null {
+  for (const child of iterRawBoxes(buf, sinf.payload, sinf.end)) {
+    if (child.type === "frma" && child.end - child.payload >= 4) {
+      const codec = fourcc(buf, child.payload);
+      if (/^[\x20-\x7e]{4}$/.test(codec)) return codec;
+    }
+  }
+  return null;
+}
+
 export function patchClassicCodecBoxes(
   buf: Uint8Array,
   opts: {
@@ -382,23 +392,38 @@ export function patchClassicCodecBoxes(
   const counts: Record<string, number> = { mp4a: 0, avc1: 0, free: 0 };
   const allowed = opts.handlers ? new Set(opts.handlers) : null;
   const allowedStbl = opts.trackStblStarts ? new Set(opts.trackStblStarts) : null;
-  const entryMap: Record<string, string> = { drms: "mp4a", drmi: "avc1", p608: "c608" };
+  const entryMap: Record<string, string> = { drms: "mp4a", drmi: "avc1", p608: "c608", enca: "mp4a", encv: "avc1" };
   for (const track of readClassicTracks(buf)) {
     const { handler, stbl, entries } = track;
     if (allowed && !allowed.has(handler)) continue;
     if (allowedStbl && !allowedStbl.has(stbl.start)) continue;
     for (const entry of entries) {
       if (opts.onlyEncrypted && !entry.encrypted) continue;
-      const newTag = entryMap[entry.type];
-      if (newTag) {
-        const bytes = [newTag.charCodeAt(0), newTag.charCodeAt(1), newTag.charCodeAt(2), newTag.charCodeAt(3)];
-        buf[entry.start + 4] = bytes[0]!;
-        buf[entry.start + 5] = bytes[1]!;
-        buf[entry.start + 6] = bytes[2]!;
-        buf[entry.start + 7] = bytes[3]!;
+      const children = classicSampleEntryChildren(buf, handler, entry.payload, entry.end);
+      // Preserve exact original audio/video codec from sinf/frma when rewriting
+      // encrypted sample entries (drms/drmi/enca/encv), while keeping p608 -> c608
+      // and leaving already-plaintext entries untouched (Go #33 + Hiro parity).
+      const fallbackTag = entryMap[entry.type];
+      let newTag = fallbackTag;
+      if (fallbackTag && entry.type !== "p608") {
+        for (const child of children) {
+          if (child.type === "sinf") {
+            const frma = extractClassicSinfFrma(buf, child);
+            if (frma) {
+              newTag = frma;
+              break;
+            }
+          }
+        }
+      }
+      if (newTag && newTag !== entry.type) {
+        buf[entry.start + 4] = newTag.charCodeAt(0);
+        buf[entry.start + 5] = newTag.charCodeAt(1);
+        buf[entry.start + 6] = newTag.charCodeAt(2);
+        buf[entry.start + 7] = newTag.charCodeAt(3);
         counts[newTag] = (counts[newTag] ?? 0) + 1;
       }
-      for (const child of classicSampleEntryChildren(buf, handler, entry.payload, entry.end)) {
+      for (const child of children) {
         if (child.type === "sinf") {
           buf[child.start + 4] = 0x66;
           buf[child.start + 5] = 0x72;

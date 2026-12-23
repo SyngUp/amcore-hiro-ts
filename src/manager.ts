@@ -2,7 +2,7 @@
 // Handles account registry, selector routing (id / username / region / default),
 // interactive Apple ID + 2FA login, single-flight KeyStore, Leases, Live Radio, and Device Slots.
 
-import { ClassicSeedContext } from "./account/classic-seed.js";
+import { ClassicSeedContext, validateSidsFraming } from "./account/classic-seed.js";
 import { provisionAndLogin, type LoginOptions } from "./account/login.js";
 import type { SubscriptionStatus } from "./account/session-status.js";
 import type { DeviceSlotList } from "./account/slots.js";
@@ -33,7 +33,7 @@ import type {
   StateStore,
   StoreSessionFile,
 } from "./store/types.js";
-import { toHex, utf8 } from "./util/bytes.js";
+import { fromB64, toB64, toHex, utf8 } from "./util/bytes.js";
 import { CoreError } from "./util/errors.js";
 
 const ACCOUNT_PREFIX = "accounts/";
@@ -123,11 +123,30 @@ export class Manager {
     }
   }
 
+  private buildSeedContextForRecord(record: AccountRecord, override?: ClassicSeedContext): ClassicSeedContext | undefined {
+    if (override) return override;
+    if (this.classicSeedContextFactory) return this.classicSeedContextFactory(record);
+    if (record.sidsB64 && record.device.android_id && record.device.state?.profile_data) {
+      try {
+        const sids = fromB64(record.sidsB64);
+        const mid60 = fromB64(record.device.state.profile_data);
+        if (mid60.byteLength === 60) {
+          return new ClassicSeedContext({
+            accountMaterial: [sids, record.device.android_id, mid60],
+          });
+        }
+      } catch {
+        // Ignore malformed persisted SIDS; caller can still re-bind via subKeyBag or setAccountSids.
+      }
+    }
+    return undefined;
+  }
+
   private registerInMemory(record: AccountRecord, classicSeedContext?: ClassicSeedContext): ManagedAccount {
     const client = new Client(record.device, record.session, {
       http: this.http,
       directHttp: this.directHttp,
-      classicSeedContext: classicSeedContext ?? this.classicSeedContextFactory?.(record),
+      classicSeedContext: this.buildSeedContextForRecord(record, classicSeedContext),
       onSessionUpdated: async (updatedSession) => {
         record.session = updatedSession;
         record.updatedAt = Date.now();
@@ -159,6 +178,7 @@ export class Manager {
   async importAccount(input: {
     device: DeviceProfileFile;
     session: StoreSessionFile;
+    sids?: Uint8Array;
     username?: string;
     region?: string;
     setDefault?: boolean;
@@ -168,20 +188,33 @@ export class Manager {
     classicAccountMaterial?: [Uint8Array, string, Uint8Array];
   }): Promise<ManagedAccountSummary> {
     const id = deriveAccountId(input.username || String(input.session.dsid));
+    let sidsB64: string | undefined;
+    let derivedMaterial = input.classicAccountMaterial;
+    if (input.sids && input.sids.byteLength > 0) {
+      const validSids = validateSidsFraming(input.sids);
+      sidsB64 = toB64(validSids);
+      if (!derivedMaterial && input.device.android_id && input.device.state?.profile_data) {
+        const mid60 = fromB64(input.device.state.profile_data);
+        if (mid60.byteLength === 60) {
+          derivedMaterial = [validSids, input.device.android_id, mid60];
+        }
+      }
+    }
     const record: AccountRecord = {
       id,
       username: input.username?.trim() || undefined,
       region: input.region?.trim().toLowerCase() || undefined,
       device: input.device,
       session: input.session,
+      sidsB64,
       updatedAt: Date.now(),
     };
     const seedCtx =
       input.classicSeedContext ??
-      (input.classicFallbackSeed || input.classicAccountMaterial
+      (input.classicFallbackSeed || derivedMaterial
         ? new ClassicSeedContext({
             fallbackSeed: input.classicFallbackSeed,
-            accountMaterial: input.classicAccountMaterial,
+            accountMaterial: derivedMaterial,
           })
         : undefined);
     const entry = this.registerInMemory(record, seedCtx);
@@ -200,11 +233,27 @@ export class Manager {
     };
   }
 
-  exportAccount(selector = ""): { device: DeviceProfileFile; session: StoreSessionFile } {
+  /** Persists and hot-loads `IC-Info.sids` for an existing account without restart (Go #67). */
+  async setAccountSids(selector: string, sids: Uint8Array): Promise<void> {
+    const acc = this.resolveAccount(selector);
+    const valid = validateSidsFraming(sids);
+    acc.record.sidsB64 = toB64(valid);
+    acc.record.updatedAt = Date.now();
+    if (acc.record.device.android_id && acc.record.device.state?.profile_data) {
+      const mid60 = fromB64(acc.record.device.state.profile_data);
+      if (mid60.byteLength === 60) {
+        acc.client.classicSeedContext.setAccountMaterial(valid, acc.record.device.android_id, mid60);
+      }
+    }
+    await this.stateStore.set(`${ACCOUNT_PREFIX}${acc.record.id}.json`, JSON.stringify(acc.record));
+  }
+
+  exportAccount(selector = ""): { device: DeviceProfileFile; session: StoreSessionFile; sids?: Uint8Array } {
     const acc = this.resolveAccount(selector);
     return {
       device: structuredClone(acc.record.device),
       session: structuredClone(acc.record.session),
+      sids: acc.record.sidsB64 ? fromB64(acc.record.sidsB64) : undefined,
     };
   }
 
@@ -287,9 +336,21 @@ export class Manager {
 
   dispatch(
     adamId: string,
-    opts?: { selector?: string; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
+    opts?: { selector?: string; bootstrap?: boolean; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
   ): Promise<DispatchResult> {
     return this.client(opts?.selector).dispatch(adamId, opts);
+  }
+
+  /**
+   * Multi-account Classic dispatch helper (mirrors Go `Manager.ClassicDispatch`, #26):
+   * forces Classic bootstrap (`628B sbsync` when needed) so `classicAssets` and account
+   * seed material are resolved consistently for Classic audio/MV playback & download.
+   */
+  classicDispatch(
+    adamId: string,
+    opts?: { selector?: string; signal?: AbortSignal; onTrace?: (entry: RouteTraceEntry) => void },
+  ): Promise<DispatchResult> {
+    return this.client(opts?.selector).dispatch(adamId, { ...opts, bootstrap: true });
   }
 
   key(
